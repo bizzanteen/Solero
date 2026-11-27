@@ -28,6 +28,28 @@ static QByteArray readFile(const QString& path) {
 class TestProfile : public QObject {
     Q_OBJECT
 private slots:
+    void toolOutputHandling_roundTripsExplicitOverridesAndLegacyDefault() {
+        QTemporaryDir tmp;
+        Profile p("Tools", tmp.path());
+        for (int i = 0; i < 3; ++i) {
+            Executable tool;
+            tool.id = QString::number(i);
+            if (i < 2) tool.clearsOutputBeforeRun = (i == 1);
+            p.executables().append(tool);
+        }
+        QVERIFY(p.save());
+        Profile reloaded("Tools", tmp.path());
+        QVERIFY(reloaded.load());
+        QCOMPARE(reloaded.executables().size(), 3);
+        QVERIFY(reloaded.executables()[0].clearsOutputBeforeRun.has_value());
+        QVERIFY(!*reloaded.executables()[0].clearsOutputBeforeRun);
+        QVERIFY(reloaded.executables()[1].clearsOutputBeforeRun.has_value());
+        QVERIFY(*reloaded.executables()[1].clearsOutputBeforeRun);
+        QVERIFY(!reloaded.executables()[2].clearsOutputBeforeRun.has_value());
+        const auto saved = QJsonDocument::fromJson(readFile(p.executablesPath())).array();
+        QVERIFY(!saved[2].toObject().contains("clearsOutputBeforeRun"));
+    }
+
     // per-profile local saves flag round-trips through settings.json.
     void localSaves_roundTrips() {
         QTemporaryDir tmp;
@@ -347,6 +369,83 @@ private slots:
         QCOMPARE(p2.executables()[1].runtime, RuntimeType::Proton);
         QVERIFY(p2.executables()[1].isCapturingOutput);
         QCOMPARE(p2.executables()[1].outputModId, QString("out-123"));
+    }
+
+    void executables_repairsLandscapeFixerDefaultIconAndKeepsCustomIcons() {
+        QTemporaryDir profiles;
+        Profile original("Icon repair", profiles.path());
+        Executable tool;
+        tool.id = "landscapefixer";
+        tool.iconPath = ":/icons/tools/autoblend.png";
+        tool.arguments = "--saved-options";
+        tool.outputModId = "landscape-output";
+        original.executables().append(tool);
+        QVERIFY(original.save());
+        Profile repaired("Icon repair", profiles.path());
+        QVERIFY(repaired.load());
+        QCOMPARE(repaired.executables()[0].iconPath, QString(":/icons/tools/landscapefixer.ico"));
+        QCOMPARE(repaired.executables()[0].arguments, tool.arguments);
+        QCOMPARE(repaired.executables()[0].outputModId, tool.outputModId);
+        Profile persisted("Icon repair", profiles.path());
+        QVERIFY(persisted.load());
+        QCOMPARE(persisted.executables()[0].iconPath, repaired.executables()[0].iconPath);
+        persisted.executables()[0].iconPath = "/custom/user-icon.png";
+        QVERIFY(persisted.save());
+        QVERIFY(persisted.load());
+        QCOMPARE(persisted.executables()[0].iconPath, QString("/custom/user-icon.png"));
+    }
+
+    void executables_reloadReplacesTools() {
+        QTemporaryDir profiles;
+        Profile p("Reload", profiles.path());
+        Executable tool;
+        tool.id = "pandora";
+        tool.name = "Pandora";
+        tool.arguments = "--saved-options";
+        tool.outputModId = "output-mod";
+        p.executables().append(tool);
+        QVERIFY(p.save());
+
+        // Reload the same instance, as IPC transaction reverts do.
+        QVERIFY(p.load());
+        QVERIFY(p.load());
+        QCOMPARE(p.executables().size(), 1);
+        QCOMPARE(p.executables()[0].arguments, tool.arguments);
+        QCOMPARE(p.executables()[0].outputModId, tool.outputModId);
+
+        // Removing the saved configuration must not retain stale tools.
+        QVERIFY(QFile::remove(p.executablesPath()));
+        QVERIFY(p.load());
+        QVERIFY(p.executables().isEmpty());
+    }
+
+    void executables_repairsSavedDuplicates() {
+        QTemporaryDir profiles;
+        Profile p("Repair", profiles.path());
+        Executable first;
+        first.id = "patcher";
+        first.name = "Patcher";
+        first.arguments = "--configured";
+        first.outputModId = "output-mod";
+        Executable duplicate = first;
+        duplicate.arguments = "--stale-copy";
+        Executable custom = first;
+        custom.id = "another-preset";
+        p.executables() << first << duplicate << custom;
+        QVERIFY(p.save());
+
+        Profile loaded("Repair", profiles.path());
+        QVERIFY(loaded.load());
+        QCOMPARE(loaded.executables().size(), 2);
+        QCOMPARE(loaded.executables()[0].arguments, first.arguments);
+        QCOMPARE(loaded.executables()[0].outputModId, first.outputModId);
+        QCOMPARE(loaded.executables()[1].id, custom.id);
+
+        Profile fresh("Repair", profiles.path());
+        QVERIFY(fresh.load());
+        QCOMPARE(fresh.executables().size(), 2);
+        QVERIFY(fresh.load());
+        QCOMPARE(fresh.executables().size(), 2);
     }
 
     // Seeding copies the template only when the profile has no executables yet,

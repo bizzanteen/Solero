@@ -2,6 +2,7 @@
 #include <QDialog>
 #include <QList>
 class QListWidget;
+class QCheckBox;
 namespace solero {
 struct Executable;
 // Manage-tools list view. It operates on the active profile's executables: the
@@ -17,8 +18,12 @@ signals:
     void editToolRequested(const QString& id);
     void removeToolRequested(const QString& id);
     void addToolRequested();
+    void checkToolUpdatesRequested();
+    void outputHandlingChanged(const QString& id, bool disableOutput);
 private:
+    void updateOutputSetting();
     const QList<Executable>* m_tools;
     QListWidget* m_list;
+    QCheckBox* m_clearOutputCheck;
 };
 }

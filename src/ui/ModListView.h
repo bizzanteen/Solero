@@ -20,7 +20,7 @@ public:
     // Quick-filter predicates by mod state (alongside the name filter).
     enum class StateFilter { All, Conflicts, UpdateAvailable, Enabled, Disabled, MissingDep };
     // Quick-filter by a per-mod flag, combined with name/state/category.
-    enum class FlagFilter { All, Fomod, Output, HasNote };
+    enum class FlagFilter { All, Fomod, Output, HasNote, Custom };
 
     explicit ModListView(QWidget* parent = nullptr);
     void setProfile(Profile* profile);
@@ -40,6 +40,9 @@ public:
     // restricts by a per-mod flag (FlagFilter::All clears it).
     void setCategoryFilter(const QString& separatorName);
     void setFlagFilter(FlagFilter flag);
+    void setCustomFlagFilter(const QString& flag);
+    QStringList customFlags() const;
+    void setSelectedCustomFlag(const QString& flag, bool enabled);
     // Ordered, de-duplicated separator (category) names in the active profile, for
     // populating the category-filter control. Empty when there's no profile.
     QStringList sectionNames() const;
@@ -82,7 +85,9 @@ signals:
     void untrackRequested(const QString& modId);
     void viewNexusPageRequested(const QString& modId);
     void updateRequested(const QString& modId);
+    void checkUpdateRequested(const QString& modId);
     void modsChanged();
+    void customFlagsChanged();
     // Re-emitted from the model for order-only changes; wired to a lighter handler
     // that skips the plugin rescan + dependency-health walk (see MainWindow).
     void modsReordered();
@@ -133,6 +138,7 @@ private:
     StateFilter m_stateFilter = StateFilter::All;
     QString m_categoryFilter;                  // empty = any category
     FlagFilter m_flagFilter = FlagFilter::All;
+    QString m_customFlag;
     QSet<QString> m_trackedNexusIds;           // see setTrackedMods()
     bool m_didAutoSize = false;
     // The Name column auto-fills the pane (and absorbs resize/zoom slack) until the

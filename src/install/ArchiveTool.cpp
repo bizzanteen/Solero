@@ -49,12 +49,29 @@ QStringList ArchiveTool::listEntries(const QString& archivePath, bool* ok) {
     if (archivePath.endsWith(".rar", Qt::CaseInsensitive)) {
         QProcess proc;
         proc.start("unrar", {"lb", archivePath});
-        if (!proc.waitForFinished(120000)) { qCWarning(lcInstall) << "unrar list timed out for" << archivePath; return result; }
-        if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) { qCWarning(lcInstall) << "unrar list failed (exit" << proc.exitCode() << ") for" << archivePath; return result; }
-        const QString out = QString::fromUtf8(proc.readAllStandardOutput());
+        QString out;
+        if (proc.waitForStarted(15000) && proc.waitForFinished(120000)
+            && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+            out = QString::fromUtf8(proc.readAllStandardOutput());
+        } else {
+            const QString bsdtar = QStandardPaths::findExecutable("bsdtar");
+            if (bsdtar.isEmpty()) {
+                qCWarning(lcInstall) << "unrar and bsdtar unavailable - cannot list" << archivePath;
+                return result;
+            }
+            qCInfo(lcInstall) << "listing RAR with bsdtar:" << archivePath;
+            QProcess fallback;
+            fallback.start(bsdtar, {"-tf", archivePath});
+            if (!fallback.waitForStarted(15000) || !fallback.waitForFinished(120000)
+                || fallback.exitStatus() != QProcess::NormalExit || fallback.exitCode() != 0) {
+                qCWarning(lcInstall) << "bsdtar list failed for" << archivePath;
+                return result;
+            }
+            out = QString::fromUtf8(fallback.readAllStandardOutput());
+        }
         for (const QString& line : out.split('\n')) {
             QString t = line.trimmed();
-            if (t.isEmpty()) continue;
+            if (t.isEmpty() || t.endsWith('/')) continue;
             t.replace('\\', '/');
             result.append(t);
         }
@@ -254,18 +271,37 @@ bool ArchiveTool::extract(const QString& archivePath, const QString& destDir,
             if (!okRar) qCWarning(lcInstall) << "unrar extract failed (exit" << proc.exitCode() << ") for" << archivePath;
             return finalizeExtract(destDir, okRar);
         }
-        // unrar not available; fall back to unar (no progress output).
-        qCWarning(lcInstall) << "unrar unavailable, falling back to unar for" << archivePath;
+        // unrar is optional; try unar before libarchive's bsdtar fallback.
+        qCInfo(lcInstall) << "unrar unavailable, trying unar for" << archivePath;
         QProcess pr;
         QEventLoop loop2;
         QObject::connect(&pr, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
                          &loop2, &QEventLoop::quit);
         pr.start("unar", {"-q", "-D", "-f", "-o", destDir, archivePath});
-        if (!pr.waitForStarted(15000)) { qCWarning(lcInstall) << "unar unavailable - cannot extract" << archivePath; return false; }
-        loop2.exec();
-        bool okUnar = pr.exitStatus() == QProcess::NormalExit && pr.exitCode() == 0;
-        if (!okUnar) qCWarning(lcInstall) << "unar extract failed (exit" << pr.exitCode() << ") for" << archivePath;
-        return finalizeExtract(destDir, okUnar);
+        bool okUnar = false;
+        if (pr.waitForStarted(15000)) {
+            loop2.exec();
+            okUnar = pr.exitStatus() == QProcess::NormalExit && pr.exitCode() == 0;
+        }
+        if (okUnar) return finalizeExtract(destDir, true);
+
+        const QString bsdtar = QStandardPaths::findExecutable("bsdtar");
+        if (bsdtar.isEmpty()) {
+            qCWarning(lcInstall) << "unrar, unar, and bsdtar unavailable - cannot extract" << archivePath;
+            return false;
+        }
+        QDir(destDir).removeRecursively();
+        QDir().mkpath(destDir);
+        qCInfo(lcInstall) << "extracting RAR with bsdtar:" << archivePath;
+        QProcess fallback;
+        fallback.start(bsdtar, {"-xf", archivePath, "-C", destDir, "--no-same-owner"});
+        if (!fallback.waitForStarted(15000) || !fallback.waitForFinished(120000)) {
+            qCWarning(lcInstall) << "bsdtar extract failed to finish for" << archivePath;
+            return false;
+        }
+        bool okBsdtar = fallback.exitStatus() == QProcess::NormalExit && fallback.exitCode() == 0;
+        if (!okBsdtar) qCWarning(lcInstall) << "bsdtar extract failed (exit" << fallback.exitCode() << ") for" << archivePath;
+        return finalizeExtract(destDir, okBsdtar);
     }
 
     QString bin = sevenZipBinary();

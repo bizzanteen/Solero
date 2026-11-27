@@ -102,22 +102,49 @@ public:
     }
 };
 
-// Flags is a strip of icons composed into one QIcon, and the default delegate
-// squeezes the whole strip into a square iconSize(), shrinking each one when a
-// row has several. Render at natural size instead.
+// Paint the full strip directly: the style's square decoration slot can shrink
+// multiple flags before drawing them, even when the column has room for them.
 class FlagsDelegate : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
-protected:
-    void initStyleOption(QStyleOptionViewItem* opt, const QModelIndex& idx) const override {
-        QStyledItemDelegate::initStyleOption(opt, idx);
-        opt->decorationAlignment = Qt::AlignCenter; // center the flag-icon strip
-        if (!opt->icon.isNull()) {
-            // actualSize keeps the strip at its drawn height (kFlagIconPx) and
-            // returns its true width, so the base delegate draws it un-squished.
-            const QSize nat = opt->icon.actualSize(QSize(1 << 16, opt->decorationSize.height()));
-            if (!nat.isEmpty()) opt->decorationSize = nat;
+    void paint(QPainter* painter, const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override {
+        QStyleOptionViewItem opt(option);
+        initStyleOption(&opt, index);
+        const QIcon strip = opt.icon;
+        opt.icon = {};
+        opt.features &= ~QStyleOptionViewItem::HasDecoration;
+        const auto* widget = opt.widget;
+        const auto* style = widget ? widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, widget);
+        if (strip.isNull()) return;
+
+        const int margin = solero::zoomScaledPx(2);
+        const QRect available = opt.rect.adjusted(margin, margin, -margin, -margin);
+        if (available.isEmpty()) return;
+        const QSize natural = strip.actualSize(QSize(65536, 65536));
+        if (natural.isEmpty()) return;
+        // Fit against the entire column and row, maintaining square individual
+        // flags. A wider column gives the strip room to grow up to the row height.
+        const QSize size = natural.scaled(available.size(), Qt::KeepAspectRatio);
+        QRect target(QPoint(), size);
+        target.moveCenter(available.center());
+        const QPixmap pixmap = strip.pixmap(natural);
+        painter->save();
+        painter->setClipRect(available);
+        painter->setRenderHint(QPainter::SmoothPixmapTransform);
+        painter->drawPixmap(target, pixmap);
+        painter->restore();
+    }
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        QSize size = QStyledItemDelegate::sizeHint(option, index);
+        const QIcon strip = index.data(Qt::DecorationRole).value<QIcon>();
+        if (!strip.isNull()) {
+            const QSize natural = strip.actualSize(QSize(65536, 65536));
+            size.setWidth(natural.width() + solero::zoomScaledPx(4));
+            size.setHeight(qMax(size.height(), natural.height() + solero::zoomScaledPx(4)));
         }
+        return size;
     }
 };
 } // namespace
@@ -290,6 +317,7 @@ void ModListView::setProfile(Profile* profile) {
                         AppConfig::instance().stagingDir());
         m_model->setDependencyWarnings(warns);
     }
+    emit customFlagsChanged();
     applyRowSpans(); // separators span full width; reset stale spans
     applyFilter(); // model rebuilt -> re-apply any active filter
     // Auto-fit columns to content only once, and only when the user has no saved
@@ -696,6 +724,29 @@ void ModListView::contextMenuEvent(QContextMenuEvent* event) {
         }
 
         menu.addSeparator();
+        auto* flagsMenu = menu.addMenu("Custom flags");
+        const auto selected = selectedModIds();
+        for (const auto& flag : customFlags()) {
+            auto* action = flagsMenu->addAction(flag);
+            action->setCheckable(true);
+            bool all = !selected.isEmpty();
+            for (const auto& id : selected) {
+                const auto* mod = m_model->profile()->modList().findById(id);
+                all = all && mod && mod->tags.contains(flag, Qt::CaseInsensitive);
+            }
+            action->setChecked(all);
+            connect(action, &QAction::triggered, this, [this, flag](bool checked) {
+                setSelectedCustomFlag(flag, checked);
+            });
+        }
+        flagsMenu->addSeparator();
+        flagsMenu->addAction("Add flag...", [this] {
+            bool ok = false;
+            const auto flag = QInputDialog::getText(this, "Custom flag", "Flag name:",
+                                                   QLineEdit::Normal, {}, &ok).trimmed();
+            if (ok && !flag.isEmpty()) setSelectedCustomFlag(flag, true);
+        });
+
         auto* renameAct = menu.addAction("Rename",
             [this, row = idx.row()]{ edit(m_model->index(row, ModListModel::ColName)); });
         renameAct->setShortcut(Qt::Key_F2);
@@ -754,6 +805,12 @@ void ModListView::contextMenuEvent(QContextMenuEvent* event) {
         // need a known Nexus mod id; Redownload is always offered (the handler
         // identifies by MD5 if needed).
         menu.addSeparator();
+        auto* checkUpdateAct = menu.addAction("Check for update",
+            [this, id = entry->id]{ emit checkUpdateRequested(id); });
+        checkUpdateAct->setEnabled(single && !entry->nexusModId.isEmpty());
+        checkUpdateAct->setToolTip(entry->nexusModId.isEmpty()
+            ? "Identify this mod on Nexus first"
+            : "Check this mod's installed file for an update without downloading it");
         if (!entry->nexusModId.isEmpty() && m_model->modHasUpdate(entry->id)) {
             const QString latest = m_model->updateLatestVersion(entry->id);
             auto* updateAct = menu.addAction(
@@ -1000,6 +1057,51 @@ void ModListView::setFlagFilter(FlagFilter flag) {
     applyFilter();
 }
 
+void ModListView::setCustomFlagFilter(const QString& flag) {
+    m_customFlag = flag;
+    m_flagFilter = FlagFilter::Custom;
+    applyFilter();
+}
+
+QStringList ModListView::customFlags() const {
+    QStringList flags;
+    if (m_model->profile()) {
+        for (const auto& mod : m_model->profile()->modList().entries()) {
+            if (mod.type != EntryType::Mod) continue;
+            for (const auto& flag : mod.tags)
+                if (!flag.trimmed().isEmpty() && !flags.contains(flag, Qt::CaseInsensitive))
+                    flags << flag;
+        }
+    }
+    flags.sort(Qt::CaseInsensitive);
+    return flags;
+}
+
+void ModListView::setSelectedCustomFlag(const QString& name, bool enabled) {
+    auto* profile = m_model->profile();
+    const QString flag = name.trimmed();
+    if (!profile || flag.isEmpty()) return;
+    const auto before = profile->modList().entries();
+    for (const auto& id : selectedModIds()) {
+        auto* mod = profile->modList().findById(id);
+        if (!mod) continue;
+        if (enabled) {
+            if (!mod->tags.contains(flag, Qt::CaseInsensitive)) mod->tags << flag;
+        } else {
+            for (qsizetype i = mod->tags.size(); i-- > 0;)
+                if (mod->tags[i].compare(flag, Qt::CaseInsensitive) == 0) mod->tags.removeAt(i);
+        }
+    }
+    if (!profile->saveModListOnly()) {
+        profile->modList().entries() = before;
+        QMessageBox::warning(this, "Custom flags", "Could not save custom flags.");
+        return;
+    }
+    refreshFlags();
+    emit customFlagsChanged();
+    applyFilter();
+}
+
 QStringList ModListView::sectionNames() const {
     QStringList names;
     if (!m_model || !m_model->profile()) return names;
@@ -1017,6 +1119,10 @@ bool ModListView::matchesState(const ModEntry* entry) const {
     if (!entry || entry->type != EntryType::Mod) return true;
     // Flag facet, independent of the state combo.
     switch (m_flagFilter) {
+        case FlagFilter::Custom:
+            if (m_customFlag.isEmpty() ? entry->tags.isEmpty()
+                                      : !entry->tags.contains(m_customFlag, Qt::CaseInsensitive)) return false;
+            break;
         case FlagFilter::All:     break;
         case FlagFilter::Fomod:   if (!entry->isFomod)     return false; break;
         case FlagFilter::Output:  if (!entry->isOutputMod) return false; break;
@@ -1047,37 +1153,27 @@ void ModListView::applyFilter() {
     const int rows = m_model->rowCount();
 
     QList<bool> hidden(rows, false);
-    // Track the current section (separator name) as we walk top-down so the
-    // category facet can hide mods that aren't under the chosen separator. Mods
-    // above the first separator have an empty section.
-    QString section;
+    QList<int> headings;
     for (int row = 0; row < rows; ++row) {
         const auto* entry = m_model->entryAt(row);
-        if (entry && entry->type == EntryType::Separator) { section = entry->name; continue; }
-        if (!entry || entry->type != EntryType::Mod) continue; // sep/Overwrite below
-        bool hide = false;
-        if (!m_filter.isEmpty())
-            hide = !entry->name.contains(m_filter, Qt::CaseInsensitive);
-        if (!hide && !m_categoryFilter.isEmpty() && section != m_categoryFilter)
-            hide = true;
-        if (!hide && !matchesState(entry))
-            hide = true;
-        hidden[row] = hide;
-    }
-    if (filtering) {
-        // Hide a separator if no mod in its section (up to the next separator or
-        // the Overwrite row) is visible.
-        for (int row = 0; row < rows; ++row) {
-            const auto* entry = m_model->entryAt(row);
-            if (!entry || entry->type != EntryType::Separator) continue;
-            bool anyVisible = false;
-            for (int r = row + 1; r < rows; ++r) {
-                const auto* e2 = m_model->entryAt(r);
-                if (!e2 || e2->type == EntryType::Separator) break; // Overwrite / next sep
-                if (!hidden[r]) { anyVisible = true; break; }
-            }
-            hidden[row] = !anyVisible;
+        if (!entry) continue;
+        if (entry->type == EntryType::Separator) {
+            while (!headings.isEmpty() &&
+                   m_model->entryAt(headings.last())->separatorLevel >= entry->separatorLevel)
+                headings.removeLast();
+            headings << row;
+            hidden[row] = filtering;
+            continue;
         }
+        if (entry->type != EntryType::Mod) continue;
+        bool categoryMatches = m_categoryFilter.isEmpty();
+        for (int heading : headings)
+            categoryMatches |= m_model->entryAt(heading)->name == m_categoryFilter;
+        const bool hide = (!m_filter.isEmpty() && !entry->name.contains(m_filter, Qt::CaseInsensitive))
+                       || !categoryMatches || !matchesState(entry);
+        hidden[row] = hide;
+        if (!hide && filtering)
+            for (int heading : headings) hidden[heading] = false;
     }
     for (int row = 0; row < rows; ++row)
         setRowHidden(row, root, hidden[row]);

@@ -387,6 +387,29 @@ inline QIcon redDownTriangleIcon(int px = kFlagIconPx) {
     p.drawPath(t);
     return QIcon(pm);
 }
+// A mod can win some files and lose others. Share one flag slot with a
+// compact green up triangle above a red down triangle, as in Mod Organizer.
+inline QIcon mixedConflictIcon(int px = kFlagIconPx) {
+    QPixmap pm = makeStatusPixmap(px);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    QPainterPath up;
+    up.moveTo(px * 0.50, px * 0.05);
+    up.lineTo(px * 0.79, px * 0.43);
+    up.lineTo(px * 0.21, px * 0.43);
+    up.closeSubpath();
+    p.setBrush(QColor("#27ae60"));
+    p.drawPath(up);
+    QPainterPath down;
+    down.moveTo(px * 0.21, px * 0.57);
+    down.lineTo(px * 0.79, px * 0.57);
+    down.lineTo(px * 0.50, px * 0.95);
+    down.closeSubpath();
+    p.setBrush(QColor("#e74c3c"));
+    p.drawPath(down);
+    return QIcon(pm);
+}
 // Has-note flag: a small lined "page" glyph.
 inline QIcon noteIcon(int px = kFlagIconPx) {
     QPixmap pm(px, px); pm.fill(Qt::transparent);

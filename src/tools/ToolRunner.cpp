@@ -16,6 +16,14 @@
 #include <QFileInfo>
 #include <QDateTime>
 #include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QScopeGuard>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QRegularExpression>
+#include <QCryptographicHash>
+#include <memory>
 
 namespace solero {
 
@@ -80,6 +88,82 @@ ToolRunner::Result ToolRunner::run(const Executable& exe, const QString& gameDir
     // genuinely new/modified file from a pre-existing unmanaged loose file that
     // merely shares the launch whole-second (see captureNewFiles).
     QHash<QString, QHash<QString, qint64>> preSnapshots;
+
+    // Synthesis regenerates named group plugins that may already be deployed.
+    // Detach only those files so generation cannot overwrite a staging hardlink.
+    // Restore the original deployment after collecting changes into the output mod.
+    std::unique_ptr<QTemporaryDir> synthesisBackup;
+    QHash<QString, QString> detachedOutputs;
+    auto hashFile = [](const QString& path) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) return QByteArray();
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!hash.addData(&file)) return QByteArray();
+        return hash.result();
+    };
+    auto restoreSynthesis = qScopeGuard([&] {
+        for (auto it = detachedOutputs.cbegin(); it != detachedOutputs.cend(); ++it) {
+            if (QFile::exists(it.key())) {
+                // A failed capture must not discard newly generated content.
+                const bool changed = hashFile(it.key()) != hashFile(it.value());
+                if (changed) {
+                    synthesisBackup->setAutoRemove(false);
+                    const QString recovery = it.value() + ".generated";
+                    if (!QFile::rename(it.key(), recovery)) {
+                        qCWarning(lcTools) << "Could not collect Synthesis output; original retained at" << it.value();
+                        continue;
+                    }
+                    qCWarning(lcTools) << "Uncollected Synthesis output retained at" << recovery;
+                } else if (!QFile::remove(it.key())) {
+                    synthesisBackup->setAutoRemove(false);
+                    qCWarning(lcTools) << "Could not restore Synthesis input; original retained at" << it.value();
+                    continue;
+                }
+            }
+            if (!QFile::rename(it.value(), it.key())) {
+                synthesisBackup->setAutoRemove(false);
+                qCWarning(lcTools) << "Could not restore Synthesis input; original retained at" << it.value();
+            }
+        }
+    });
+    if (exe.id == "synthesis" && capture) {
+        QFile settings(QFileInfo(exe.binaryPath).absolutePath() + "/PipelineSettings.json");
+        if (settings.open(QIODevice::ReadOnly)) {
+            QStringList groupPatterns;
+            const auto pipeline = QJsonDocument::fromJson(settings.readAll()).object();
+            for (const auto& profile : pipeline["Profiles"].toArray())
+                for (const auto& group : profile.toObject()["Groups"].toArray()) {
+                    const QString name = group.toObject()["Name"].toString();
+                    if (!name.isEmpty()) groupPatterns << QRegularExpression::escape(name);
+                }
+            if (!groupPatterns.isEmpty()) {
+                const QRegularExpression outputName("^(?:" + groupPatterns.join('|') + ")[0-9]*\\.(?:esp|esm|esl)$",
+                                                    QRegularExpression::CaseInsensitiveOption);
+                const QDir dataDir(AppConfig::instance().dataDir());
+                for (const auto& file : dataDir.entryInfoList(QDir::Files)) {
+                    if (!outputName.match(file.fileName()).hasMatch()) continue;
+                    if (!synthesisBackup) {
+                        synthesisBackup = std::make_unique<QTemporaryDir>(dataDir.path() + "/.solero-synthesis-XXXXXX");
+                        if (!synthesisBackup->isValid()) {
+                            r.error = "Could not protect existing Synthesis outputs before launch.";
+                            return r;
+                        }
+                    }
+                    const QString original = file.absoluteFilePath();
+                    const QString backup = synthesisBackup->path() + "/" + file.fileName();
+                    if (!QFile::rename(original, backup)) {
+                        r.error = "Could not protect existing Synthesis output: " + file.fileName();
+                        return r;
+                    }
+                    detachedOutputs.insert(original, backup);
+                    if (!QFile::copy(backup, original)) {
+                        r.error = "Could not prepare Synthesis input: " + file.fileName();
+                        return r;
+                    }
+                }
+            }
+        }
+    }
 
     QProcess proc;
     // Many Windows tools (xEdit, DynDOLOD) expect cwd to be their install dir.
@@ -147,6 +231,14 @@ ToolRunner::Result ToolRunner::run(const Executable& exe, const QString& gameDir
         ov["STORE"] = "none";
         ov["PROTONPATH"] = protonDir;
         ov["PROTON_VERB"] = "waitforexitandrun";
+        // Try Proton's Wayland driver for Pandora's pointer-coordinate issue,
+        // and WineD3D as a rendering workaround for its black popups. Keep
+        // these switches scoped to Pandora; neither changes the shared Skyrim
+        // prefix or other tools.
+        if (exe.id == "pandora") {
+            ov["PROTON_ENABLE_WAYLAND"] = "1";
+            ov["PROTON_USE_WINED3D"] = "1";
+        }
         QStringList pargs; pargs << exe.binaryPath; pargs += args;
         const solero::HostCommand protonCmd = hostCommand("umu-run", pargs, ov, runningInFlatpak());
         if (protonCmd.applyEnvToProcess) {
@@ -193,10 +285,16 @@ ToolRunner::Result ToolRunner::run(const Executable& exe, const QString& gameDir
         // Skip files owned by the active deployment so a deployed mod file isn't
         // moved into the capture target merely because its mtime was bumped.
         DeployRecord rec = DeployRecord::loadFromFile(DeployEngine::recordPath(gameDir));
+        QSet<QString> managedChangedPaths;
+        for (auto it = detachedOutputs.cbegin(); it != detachedOutputs.cend(); ++it) {
+            const auto current = hashFile(it.key());
+            if (!current.isEmpty() && current != hashFile(it.value()))
+                managedChangedPaths.insert(it.key());
+        }
         QString warning;
         for (const QString& base : captureBases)
             captureNewFiles(base, destBase, gameDir, runStart, rec,
-                            preSnapshots.value(base), &warning);
+                            preSnapshots.value(base), &warning, managedChangedPaths);
         r.output += warning;
     }
 
@@ -231,7 +329,8 @@ int ToolRunner::captureNewFiles(const QString& captureBase, const QString& destB
                                 const QString& gameDir, const QDateTime& runStart,
                                 const DeployRecord& record,
                                 const QHash<QString, qint64>& preSnapshot,
-                                QString* warning) {
+                                QString* warning,
+                                const QSet<QString>& managedChangedPaths) {
     QDir dataDir(captureBase);
     QDir gameRoot(gameDir);
     int moved = 0, failures = 0;
@@ -246,16 +345,17 @@ int ToolRunner::captureNewFiles(const QString& captureBase, const QString& destB
     while (it.hasNext()) {
         QString f = it.next();
         const qint64 mtime = it.fileInfo().lastModified().toMSecsSinceEpoch();
-        if (it.fileInfo().lastModified() < cutoff) continue;
+        const bool managedOutputChanged = managedChangedPaths.contains(f);
+        if (!managedOutputChanged && it.fileInfo().lastModified() < cutoff) continue;
         // Whole-second floor can sweep up an UNMANAGED pre-existing loose file
         // written in the same second before launch. Guard with the pre-launch
         // snapshot: capture only if the file is genuinely new (absent from the
         // snapshot) OR its mtime is strictly greater than its snapshot value.
         auto snapIt = preSnapshot.constFind(f);
-        if (snapIt != preSnapshot.constEnd() && mtime <= snapIt.value()) continue;
+        if (!managedOutputChanged && snapIt != preSnapshot.constEnd() && mtime <= snapIt.value()) continue;
         // relPath relative to gameDir (e.g. "Data/SKSE/Plugins/foo.dll") matches
         // the deploy record's keys; a managed/deployed file is left in place.
-        if (!record.ownerOf(gameRoot.relativeFilePath(f)).isEmpty()) continue;
+        if (!managedOutputChanged && !record.ownerOf(gameRoot.relativeFilePath(f)).isEmpty()) continue;
         QString relUnderData = dataDir.relativeFilePath(f);
         QString dst = destBase + "/" + relUnderData;
         QDir().mkpath(QFileInfo(dst).path());

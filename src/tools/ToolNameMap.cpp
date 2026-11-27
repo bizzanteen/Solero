@@ -10,17 +10,38 @@ QString presetIdForToolName(const QString& name, const QString& binary) {
             || base.contains(QLatin1String(kw), Qt::CaseInsensitive);
     };
 
-    // Order matters: check the more specific names first (e.g. "TexGen" and
-    // "DynDOLOD" both map to the dyndolod preset; SSEEdit/xEdit -> xedit).
-    if (hits("DynDOLOD") || hits("TexGen"))     return "dyndolod";
+    // Distinct generators need separate output targets and launch settings.
+    if (hits("ACMOS") || hits("A Clear Map of Skyrim Road Generator")) return "acmos";
+    if (hits("TexGen"))                        return "texgen";
+    if (hits("AnvilLOD"))                      return "anvillod";
+    if (hits("xLODGen") || hits("SSELODGen"))  return "xlodgen";
+    if (hits("DynDOLOD"))                      return "dyndolod";
     if (hits("SSEEdit") || hits("xEdit"))       return "xedit";
     if (hits("Nemesis"))                        return "nemesis";
     if (hits("Pandora"))                        return "pandora";
+    if (hits("LandscapeFixer") || hits("Landscape Fixer")) return "landscapefixer";
+    if (hits("AutoBlend"))                      return "autoblend";
     if (hits("Synthesis"))                      return "synthesis";
+    if (hits("EasyNPC"))                        return "easynpc-next";
     if (hits("ESLifier"))                       return "eslifier";
     if (hits("PGPatcher"))                      return "pgpatcher";
     if (hits("Radium"))                         return "radium";
     return QString();
+}
+
+QStringList findOutputModIds(const QList<ModEntry>& mods, const QString& toolName) {
+    QStringList ids;
+    const QString key = toolName.trimmed();
+    if (key.isEmpty()) return ids;
+    for (const auto& mod : mods) {
+        if (mod.type != EntryType::Mod || mod.name.contains("Resource", Qt::CaseInsensitive))
+            continue;
+        if (mod.name.contains(key, Qt::CaseInsensitive)
+            && (mod.isOutputMod || mod.name.contains("Output", Qt::CaseInsensitive))
+            && !ids.contains(mod.id))
+            ids.append(mod.id);
+    }
+    return ids;
 }
 
 QString findOutputModId(const QList<ModEntry>& mods, const QString& toolName) {

@@ -75,6 +75,7 @@ void PluginListModel::reconcile(const QStringList& available) {
         const CachedMeta& cm = cachedMeta(dataDir + "/" + pe.filename);
         pe.masters    = cm.masters;
         pe.isOfficial = officialRank(pe.filename) >= 0;
+        if (pe.isOfficial) pe.enabled = true;
         const bool esmExt = pe.filename.endsWith(".esm", Qt::CaseInsensitive);
         const bool eslExt = pe.filename.endsWith(".esl", Qt::CaseInsensitive);
         // "Master" (ESM) is by EXTENSION only: a master-FLAGGED .esp (e.g. USSEP) is

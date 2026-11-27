@@ -531,6 +531,8 @@ QVariant ModListModel::data(const QModelIndex& idx, int role) const {
                              ? QStringLiteral("Provides the selected plugin (winning source)")
                              : QStringLiteral("Also provides the selected plugin (overridden source)"));
         }
+        if (!entry.tags.isEmpty())
+            tips << "Custom flags: " + entry.tags.join(", ");
         if (entry.isOutputMod)
             tips << QStringLiteral("Output mod (captures a tool's generated files)");
         if (m_overwritingMods.contains(entry.id))
@@ -593,13 +595,17 @@ QVariant ModListModel::data(const QModelIndex& idx, int role) const {
         const int fp = solero::zoomScaledPx(solero::kFlagIconPx);
         QList<QIcon> icons;
         if (entry.isOutputMod)                     icons << solero::outputModIcon(fp);
-        if (m_overwritingMods.contains(entry.id)) icons << solero::greenUpTriangleIcon(fp);
-        if (m_overwrittenMods.contains(entry.id)) icons << solero::redDownTriangleIcon(fp);
+        const bool wins = m_overwritingMods.contains(entry.id);
+        const bool loses = m_overwrittenMods.contains(entry.id);
+        if (wins && loses) icons << solero::mixedConflictIcon(fp);
+        else if (wins)     icons << solero::greenUpTriangleIcon(fp);
+        else if (loses)    icons << solero::redDownTriangleIcon(fp);
         if (m_depWarnings.contains(entry.id))      icons << solero::errorSignIcon(fp);
         // The "update available" indicator lives in the Version column only (the
         // yellow up-arrow + "installed -> latest" text), not here in Flags.
         if (!entry.note.isEmpty())                 icons << solero::noteIcon(fp);
         if (entry.isFomod)                         icons << solero::fomodIcon(entry.fomodStatus, fp);
+        if (!entry.tags.isEmpty()) icons << renderSvgIcon(":/icons/separators/misc.svg", QColor("#65c9c1"), fp);
         if (icons.isEmpty()) return {};
         return solero::composeIcons(icons, fp);
     }

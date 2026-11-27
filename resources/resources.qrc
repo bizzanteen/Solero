@@ -5,6 +5,9 @@
     <file>icons/tools/xedit.png</file>
     <file>icons/tools/xedit-qac.png</file>
     <file>icons/tools/dyndolod.png</file>
+    <file>icons/tools/anvillod.png</file>
+    <file>icons/tools/xlodgen.png</file>
+    <file>icons/tools/texgen.png</file>
     <file>icons/tools/nemesis.png</file>
     <file>icons/tools/pandora.png</file>
     <file>icons/tools/eslifier.png</file>
@@ -12,6 +15,10 @@
     <file>icons/tools/synthesis.png</file>
     <file>icons/tools/radium.png</file>
     <file>icons/tools/bodyslide.png</file>
+    <file>icons/tools/autoblend.png</file>
+    <file>icons/tools/landscapefixer.ico</file>
+    <file>icons/tools/acmos.ico</file>
+    <file>icons/tools/easynpc-next.ico</file>
     <file>icons/separators/core.svg</file>
     <file>icons/separators/output.svg</file>
     <file>icons/separators/books.svg</file>

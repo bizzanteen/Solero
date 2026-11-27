@@ -12,7 +12,8 @@ struct InstallConflict { InstallConflictKind kind = InstallConflictKind::NoConfl
 // Non-const ModList& only because find* helpers are non-const.
 inline InstallConflict classifyInstallConflict(ModList& ml, const QString& modId,
                                                const QString& fileId,
-                                               const QString& version) {
+                                               const QString& version,
+                                               bool supplementalFile = false) {
     if (modId.isEmpty()) return {};
     if (ModEntry* same = ml.findByNexusFile(modId, fileId))
         return {InstallConflictKind::SameFile, same->id};
@@ -39,7 +40,7 @@ inline InstallConflict classifyInstallConflict(ModList& ml, const QString& modId
     // file + an NG DLL) must never hit the version dialog - Keep Both would attach
     // a sibling file as a bogus "version". Attach it silently to the top-level entry.
     // VersionConflict only fires when exactly one entry owns the modId.
-    if (modIdCount > 1)
+    if (supplementalFile || modIdCount > 1)
         return {InstallConflictKind::SiblingFile, target->id};
     const QString a = normalizeVersion(version), b = normalizeVersion(target->version);
     if (!a.isEmpty() && !b.isEmpty() && a != b)

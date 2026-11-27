@@ -10,6 +10,19 @@ func Register(server *mcp.Server) {
 	client := soleroclient.New("")
 
 	mcp.AddTool(server, &mcp.Tool{
+		Name:        "prepare_mod_install",
+		Description: "Prepare a local archive as an install session. Returns FOMOD steps and installed-file states for patch selection, or a proposed simple-archive layout. Inspect the full response before committing.",
+	}, tools.PrepareArchiveInstall(client))
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "prepare_nexus_install",
+		Description: "Download and prepare a Nexus file for installation. Requires Solero Nexus authentication and download entitlement. Returns FOMOD steps and installed-file states for patch selection, or a proposed simple-archive layout.",
+	}, tools.PrepareNexusInstall(client))
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "mod_install_session",
+		Description: "Operate on a prepared mod installation: get current choices/status, choose FOMOD options by their returned ids, accept a reviewed simple-archive file mapping, commit the install, or cancel. Commit updates Solero's profile and safely stages files; it does not deploy them into the running game.",
+	}, tools.InstallSession(client))
+
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_mods",
 		Description: "List all mods in the active Solero profile, including separators and their order.",
 	}, tools.ListMods(client))
@@ -43,6 +56,18 @@ func Register(server *mcp.Server) {
 		Name:        "move_mod",
 		Description: "Move a mod to a different priority position (0 = lowest priority). Higher priority mods overwrite lower priority mods' files. Tracked - revert with ai_revert.",
 	}, tools.MoveMod(client))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "repair_nexus_mod",
+		Description: "Download a specific Nexus file through Solero and install it into an existing mod entry. " +
+			"Use the local target_mod_id from list_mods and the Nexus mod/file ids and game domain from the mod's meta.ini. " +
+			"Requires a configured Nexus API key and a download entitlement; FOMOD installers may ask for choices in Solero.",
+	}, tools.RepairNexusMod(client))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "repair_status",
+		Description: "Check a repair_nexus_mod request using its request_id. Status is resolving, queued, installing, installed, or failed.",
+	}, tools.RepairStatus(client))
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "list_loot_rules",

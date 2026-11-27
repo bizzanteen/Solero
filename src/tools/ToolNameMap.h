@@ -27,4 +27,8 @@ QString presetIdForToolName(const QString& name, const QString& binary);
 // Returns the matched mod's id, or "" if none. Pure / headless-testable.
 QString findOutputModId(const QList<ModEntry>& mods, const QString& toolName);
 
+// All matching output mods, including imported/profile-qualified duplicates.
+// Used when excluding a generator's outputs from another patcher's input.
+QStringList findOutputModIds(const QList<ModEntry>& mods, const QString& toolName);
+
 }

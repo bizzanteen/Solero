@@ -154,6 +154,8 @@ private:
     void onExportProfile();      // write the active profile to a .solero-profile.json manifest
     void onImportProfile();      // reconstruct a profile from a .solero-profile.json manifest
     void onInstallWabbajack();
+    void onBrowseCollections();
+    void onOpenCollection(const QString& link);
     // Refresh the combo and prompt to switch to a freshly imported profile.
     // The importer has already made `name` the active profile (freeing the old
     // one), so callers pass priorActiveName - the profile that was active before
@@ -166,7 +168,7 @@ private:
     QString startNxmDownload(const QString& url);
     void onNexusDownload(const QString& modId, const QString& fileId,
                          const QString& fileName, const QString& version);
-    void installFromArchive(const QString& archive);
+    void installFromArchive(const QString& archive, const QString& replaceModId = QString());
     void onReinstallMod(const QString& modId);
     // "Create Mod from Overwrite…": prompt for a name, move the overwrite dir's
     // contents into a new mod's staging Data, append it at the bottom of the load
@@ -203,7 +205,7 @@ private:
 
     // Async Nexus update check. silentIfNone is for the on-profile-load path: it
     // no-ops when there's no API key, no Nexus metadata, or a check is running.
-    void runUpdateCheck(bool silentIfNone);
+    void runUpdateCheck(bool silentIfNone, const QString& onlyModId = {});
     // After a profile finishes loading, fire an auto update check if enabled and
     // not throttled (>6h since the last check) and a key is available.
     void maybeAutoCheckUpdates();
@@ -226,7 +228,7 @@ private:
     // proceed (already deployed, or the user chose to deploy now / always). Honors
     // AppConfig::autoDeployBeforeLaunch (silent deploy + skip the modal). `reason`
     // is a short phrase shown in the prompt (e.g. "launching the game").
-    bool ensureDeployed(const QString& reason);
+    bool ensureDeployed(const QString& reason, const std::function<bool()>& deploy = {});
     // Push the load order, INIs and save redirect into the live prefix.
     // ensureDeployed() returns early when the modlist is clean, so without this a
     // reorder never reaches the game. Cheap and idempotent; runs every launch.
@@ -375,6 +377,7 @@ private:
     // Profile menu: per-profile INI / save toggles for the active profile.
     QAction* m_localInisAction = nullptr;
     QAction* m_localSavesAction = nullptr;
+    bool m_collectionImportOpen = false;
     QAction* m_wabbajackAction = nullptr;
     QAction* m_bethiniAction = nullptr;
     // View ▸ Zoom: preset actions (exclusive) + a disabled "Current: N%" label.
@@ -398,6 +401,8 @@ private:
     struct UpdateScan {
         QHash<QString, QPair<QString,QString>> updates;  // local id -> {installed, latest}
         QHash<QString, QPair<QString,QString>> backfill; // local id -> {fileId, version}
+        QString targetId; // empty for a full-profile scan
+        QString error;    // a failed individual check must not clear existing flags
         quint64 gen = 0; // generation this scan belongs to (see m_updateGen)
     };
     QFutureWatcher<UpdateScan> m_updateWatcher;
@@ -424,6 +429,8 @@ private:
     // finishes, the existing mod is reinstalled in place instead of added anew.
     struct PendingUpdate { QString modId, fileId, version; };
     QHash<QString, PendingUpdate> m_pendingUpdates;
+    struct PendingMcpRepair { QString requestId, targetModId, profileName; };
+    QHash<QString, PendingMcpRepair> m_pendingMcpRepairs;
     // In-flight reinstall downloads (archive was missing on disk), keyed by saved
     // filename -> local modId. When the download finishes, onReinstallMod is
     // re-invoked; the archive is now present (located by its Nexus sidecar).

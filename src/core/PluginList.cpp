@@ -21,7 +21,7 @@ void PluginList::remove(const QString& fn) {
 void PluginList::move(int from, int to) { m_plugins.move(from, to); }
 
 void PluginList::setEnabled(const QString& fn, bool en) {
-    if (auto* p = findByFilename(fn)) p->enabled = en;
+    if (auto* p = findByFilename(fn)) p->enabled = p->isOfficial || en;
 }
 
 PluginEntry* PluginList::findByFilename(const QString& fn) {
@@ -107,7 +107,7 @@ void PluginList::restoreSnapshot(const QList<QPair<QString, bool>>& snapshot) {
     // 1. Apply the snapshot's enabled state to every plugin still present.
     for (auto& p : m_plugins) {
         auto it = snapPos.constFind(p.filename.toLower());
-        if (it != snapPos.constEnd()) p.enabled = snapshot[it.value()].second;
+        if (it != snapPos.constEnd()) p.enabled = p.isOfficial || snapshot[it.value()].second;
     }
 
     // 2. Reorder. Sort key, in order of precedence:

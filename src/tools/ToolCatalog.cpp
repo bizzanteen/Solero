@@ -39,7 +39,47 @@ const QList<ToolPreset>& ToolCatalog::presets() {
             t.authorUrl = "https://www.nexusmods.com/users/3155782";
             t.producesOutput = true;
             t.outputModName = "DynDOLOD Output";
-            t.extraActions = {{ "Run TexGen", "TexGenx64.exe", "-sse", "TexGen Output" }};
+            t.writesOutputDirectly = true;
+            t.clearsOutputBeforeRun = true;
+            v << t;
+        }
+
+        {
+            ToolPreset t = nexus("anvillod", "AnvilLOD", "CageTV / Julio005", "194477",
+                                 "AnvilLOD.App.exe", "");
+            t.description = "Generate object and tree LOD from Solero's deployed Data folder. Run TexGen first. Uses its own output mod; switching from DynDOLOD requires the author's save migration steps.";
+            t.docsUrl = "https://github.com/CageTV/AnvilLOD#readme";
+            t.authorUrl = "https://github.com/CageTV";
+            t.producesOutput = true;
+            t.outputModName = "AnvilLOD Output";
+            t.writesOutputDirectly = true;
+            t.clearsOutputBeforeRun = true;
+            // The framework-dependent WPF app targets .NET 10. The SDK setup
+            // installs the current LTS including its Windows Desktop runtime.
+            t.needsDotNet = true;
+            v << t;
+        }
+
+        {
+            ToolPreset t = github("xlodgen", "xLODGen", "Sheson & the xEdit Team", "sheson", "xLODGen",
+                                  "xLODGen.", "xLODGenx64.exe", "-sse");
+            t.docsUrl = "https://dyndolod.info/Help/xLODGen";
+            t.description = "Generate terrain LOD meshes and textures using the author's official xLODGen beta release.";
+            t.producesOutput = true;
+            t.outputModName = "xLODGen Output";
+            t.writesOutputDirectly = true;
+            v << t;
+        }
+
+        {
+            ToolPreset t = nexus("texgen", "TexGen", "Sheson", "68518",
+                                 "TexGenx64.exe", "-sse");
+            t.description = "Generate object LOD textures and tree billboards for DynDOLOD.";
+            t.docsUrl = "https://dyndolod.info/Help/TexGen";
+            t.authorUrl = "https://www.nexusmods.com/users/3155782";
+            t.producesOutput = true;
+            t.outputModName = "TexGen Output";
+            t.writesOutputDirectly = true;
             v << t;
         }
 
@@ -88,6 +128,8 @@ const QList<ToolPreset>& ToolCatalog::presets() {
             t.proton = true;
             t.producesOutput = true;
             t.outputModName = "Pandora Output";
+            t.writesOutputDirectly = true;
+            t.clearsOutputBeforeRun = true;
             v << t;
         }
 
@@ -110,9 +152,11 @@ const QList<ToolPreset>& ToolCatalog::presets() {
             t.proton = true;
             t.producesOutput = true;
             t.outputModName = "PGPatcher Output";
-            // Reads the deployed meshes and the fake-MO2 mod list, so its own
-            // previous output has to be out of both or it re-patches it.
+            t.writesOutputDirectly = true;
+            // Reads source meshes from the fake-MO2 mod list: previous PGPatcher
+            // and generated LOD assets must all be absent from its inputs.
             t.clearsOutputBeforeRun = true;
+            t.additionalOutputsToDisable = {"DynDOLOD", "TexGen"};
             v << t;
         }
 
@@ -141,7 +185,64 @@ const QList<ToolPreset>& ToolCatalog::presets() {
             v << t;
         }
 
-        for (auto& t : v) t.iconResource = ":/icons/tools/" + t.id + ".png";
+        {
+            ToolPreset t = nexus("acmos", "ACMOS Road Generator", "DoubleYou", "79205",
+                                 "ACMOS Road Generator.exe", "");
+            t.description = "Add roads or paths to xLODGen terrain LOD for A Clear Map of Skyrim. Run after generating terrain LOD; use Paths Only with FOLIP.";
+            t.docsUrl = "https://www.nexusmods.com/skyrimspecialedition/mods/79205";
+            t.authorUrl = "https://github.com/DoubleYouC";
+            t.producesOutput = true;
+            t.outputModName = "ACMOS Road Generator Output";
+            t.writesOutputDirectly = true;
+            t.iconResource = ":/icons/tools/acmos.ico";
+            v << t;
+        }
+
+        {
+            ToolPreset t = nexus("easynpc-next", "EasyNPC Next", "AlaxoucheModding / focustense", "187138",
+                                 "EasyNPC.exe", "");
+            t.description = "Choose NPC appearances and merge their face data with gameplay changes. Select the output mod's Data folder in EasyNPC before building.";
+            t.docsUrl = "https://www.nexusmods.com/skyrimspecialedition/mods/187138";
+            t.authorUrl = "https://github.com/Alaxouche/EasyNPC-Next";
+            t.iconResource = ":/icons/tools/easynpc-next.ico";
+            t.needsDotNet = true;
+            t.producesOutput = true;
+            t.outputModName = "EasyNPC Next Output";
+            t.writesOutputDirectly = true;
+            v << t;
+        }
+
+        {
+            // The former Nexus page (188398) is removed. The author's
+            // official GitHub releases still publish the Windows build.
+            ToolPreset t = github("autoblend", "AutoBlend", "Cl3mus", "Cl3mus33", "AutoBlend",
+                                  "win-x64.zip", "AutoBlend.exe", "");
+            t.description = "Patch landscape meshes to alpha-blend where texture variants support it.";
+            t.docsUrl = "https://github.com/Cl3mus33/AutoBlend";
+            t.producesOutput = true;
+            t.outputModName = "AutoBlend Output";
+            t.writesOutputDirectly = true;
+            t.clearsOutputBeforeRun = true;
+            v << t;
+        }
+
+        {
+            ToolPreset t = nexus("landscapefixer", "Landscape Fixer", "Cl3mus", "198142",
+                                 "LandscapeFixer.exe", "");
+            t.description = "Fix landscape snow and blending in one run and one output plugin. Replaces separate Snow Fixer and AutoBlend runs; run before PGPatcher and LOD generation.";
+            t.docsUrl = "https://github.com/Cl3mus33/LandscapeFixer";
+            t.authorUrl = "https://github.com/Cl3mus33";
+            t.producesOutput = true;
+            t.outputModName = "Landscape Fixer Output";
+            t.writesOutputDirectly = true;
+            t.clearsOutputBeforeRun = true;
+            t.additionalOutputsToDisable = {"AutoBlend", "Snow Fixer"};
+            t.iconResource = ":/icons/tools/landscapefixer.ico";
+            v << t;
+        }
+
+        for (auto& t : v)
+            if (t.iconResource.isEmpty()) t.iconResource = ":/icons/tools/" + t.id + ".png";
         return v;
     }();
     return p;

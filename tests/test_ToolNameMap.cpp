@@ -11,6 +11,8 @@ static ModEntry mod(const QString& name, const QString& id, bool out = false) {
 class TestToolNameMap : public QObject { Q_OBJECT
 private slots:
     void mapsByName() {
+        QCOMPARE(presetIdForToolName("Landscape Fixer", ""), QString("landscapefixer"));
+        QCOMPARE(presetIdForToolName("", "/tools/LandscapeFixer.exe"), QString("landscapefixer"));
         QCOMPARE(presetIdForToolName("DynDOLOD", ""),        QString("dyndolod"));
         QCOMPARE(presetIdForToolName("SSEEdit", ""),         QString("xedit"));
         QCOMPARE(presetIdForToolName("xEdit", ""),           QString("xedit"));
@@ -29,9 +31,9 @@ private slots:
                  QString("nemesis"));
         QCOMPARE(presetIdForToolName("", "/i/tools/DynDOLOD/DynDOLODx64.exe"), QString("dyndolod"));
     }
-    void texGenMapsToDyndolod() {
+    void texGenHasItsOwnPreset() {
         QCOMPARE(presetIdForToolName("TexGen", "/i/tools/DynDOLOD/TexGenx64.exe"),
-                 QString("dyndolod"));
+                 QString("texgen"));
     }
     void caseInsensitive() {
         QCOMPARE(presetIdForToolName("dyndolod", ""), QString("dyndolod"));

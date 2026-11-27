@@ -16,6 +16,27 @@ function(add_solero_test name)
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
+add_executable(test_CollectionPlan test_CollectionPlan.cpp ../src/collections/CollectionPlan.cpp)
+target_include_directories(test_CollectionPlan PRIVATE ../src)
+target_link_libraries(test_CollectionPlan PRIVATE Qt6::Core Qt6::Test)
+add_test(NAME test_CollectionPlan COMMAND test_CollectionPlan)
+
+add_solero_test(test_CollectionFiles)
+target_sources(test_CollectionFiles PRIVATE test_CollectionFiles.h)
+target_sources(test_CollectionFiles PRIVATE
+  ../src/collections/CollectionFiles.cpp ../src/collections/CollectionPlan.cpp
+  ../src/collections/CollectionProfile.cpp ../src/loot/LootUserlist.cpp
+  ../src/fomod/FomodSession.cpp ../src/fomod/FomodEngine.cpp ../src/fomod/FomodCondition.cpp
+  ../src/install/ModInstaller.cpp ../src/install/DataDirDetector.cpp ../src/install/ArchiveTool.cpp
+  ../src/install/PluginScanner.cpp
+  ../src/bethini/IniFile.cpp
+)
+target_link_libraries(test_CollectionFiles PRIVATE Qt6::Xml)
+if(BZip2_FOUND)
+  target_compile_definitions(test_CollectionFiles PRIVATE SOLERO_HAVE_BZIP2)
+  target_link_libraries(test_CollectionFiles PRIVATE BZip2::BZip2)
+endif()
+
 add_solero_test(test_ModList)
 add_solero_test(test_ModVariants)
 add_solero_test(test_InstallConflict)
@@ -38,6 +59,12 @@ add_solero_test(test_AppConfig)
 add_solero_test(test_VersionUtil)
 add_solero_test(test_PluginList)
 add_solero_test(test_Profile)
+
+add_executable(test_ToolsManagerDialog test_ToolsManagerDialog.cpp
+  ../src/ui/ToolsManagerDialog.cpp ../src/tools/ToolCatalog.cpp)
+target_include_directories(test_ToolsManagerDialog PRIVATE ../src)
+target_link_libraries(test_ToolsManagerDialog PRIVATE Qt6::Core Qt6::Widgets Qt6::Test)
+add_test(NAME test_ToolsManagerDialog COMMAND test_ToolsManagerDialog)
 add_solero_test(test_DeploySignature)
 add_solero_test(test_LoadOrderBackup)
 
@@ -280,6 +307,7 @@ add_test(NAME test_ToolRunner COMMAND test_ToolRunner)
 # settings.json. Compile it with the core model sources (same set the simple
 # add_solero_test helper uses) so Profile/PluginList resolve.
 add_executable(test_RadiumPrep test_RadiumPrep.cpp
+  ../src/install/PluginScanner.cpp
   ../src/tools/RadiumPrep.cpp
   ../src/core/ModList.cpp
   ../src/core/PluginList.cpp
@@ -517,6 +545,7 @@ if(NOT _qt_plugins)
 endif()
 
 add_executable(test_WabbajackEngine test_WabbajackEngine.cpp
+  ../src/core/HostProcess.cpp
   ../src/wabbajack/WabbajackEngine.cpp
   ../src/tools/ToolDownloader.cpp
   ../src/tools/ToolCatalog.cpp
@@ -730,7 +759,7 @@ target_link_libraries(test_NexusLoginFill PRIVATE Qt6::Core Qt6::Test)
 add_test(NAME test_NexusLoginFill COMMAND test_NexusLoginFill)
 
 # shouldClearOutputBeforeRun is header-only (tools/OutputModGate.h).
-add_executable(test_OutputModGate test_OutputModGate.cpp)
+add_executable(test_OutputModGate test_OutputModGate.cpp ../src/tools/ToolNameMap.cpp)
 target_include_directories(test_OutputModGate PRIVATE ../src ${CMAKE_BINARY_DIR}/include)
 target_link_libraries(test_OutputModGate PRIVATE Qt6::Core Qt6::Test)
 add_test(NAME test_OutputModGate COMMAND test_OutputModGate)
@@ -746,3 +775,26 @@ add_executable(test_DownloadMeta test_DownloadMeta.cpp)
 target_include_directories(test_DownloadMeta PRIVATE ../src ${CMAKE_BINARY_DIR}/include)
 target_link_libraries(test_DownloadMeta PRIVATE Qt6::Core Qt6::Test)
 add_test(NAME test_DownloadMeta COMMAND test_DownloadMeta)
+
+# Tool release detection and transactional replacement, with local process fixtures.
+add_executable(test_ToolUpdates test_ToolUpdates.cpp
+  ../src/tools/ToolCatalog.cpp
+  ../src/tools/ToolDownloader.cpp ../src/install/ArchiveTool.cpp ../src/core/Log.cpp ../src/core/HostProcess.cpp)
+target_include_directories(test_ToolUpdates PRIVATE ../src ${CMAKE_BINARY_DIR}/include)
+target_link_libraries(test_ToolUpdates PRIVATE Qt6::Core Qt6::Gui Qt6::Test)
+add_test(NAME test_ToolUpdates COMMAND test_ToolUpdates)
+
+add_executable(test_ToolUpdatesDialog test_ToolUpdatesDialog.cpp
+  ../src/ui/ToolUpdatesDialog.cpp ../src/tools/ToolDownloader.cpp
+  ../src/tools/ToolCatalog.cpp ../src/install/ArchiveTool.cpp
+  ../src/core/Log.cpp ../src/core/HostProcess.cpp)
+target_include_directories(test_ToolUpdatesDialog PRIVATE ../src ${CMAKE_BINARY_DIR}/include)
+target_link_libraries(test_ToolUpdatesDialog PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Test)
+add_test(NAME test_ToolUpdatesDialog COMMAND test_ToolUpdatesDialog)
+set_tests_properties(test_ToolUpdatesDialog PROPERTIES
+  ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${_qt_plugins}")
+
+add_executable(test_AnvilLodConfig test_AnvilLodConfig.cpp)
+target_include_directories(test_AnvilLodConfig PRIVATE ../src)
+target_link_libraries(test_AnvilLodConfig PRIVATE Qt6::Core Qt6::Test)
+add_test(NAME test_AnvilLodConfig COMMAND test_AnvilLodConfig)

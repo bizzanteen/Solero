@@ -6,6 +6,8 @@
 #include "core/FileUtil.h"
 #include "core/StagingFolder.h"
 #include "core/AppConfig.h"
+#include "install/PluginScanner.h"
+#include <QSet>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -43,10 +45,61 @@ QStringList buildMo2Modlist(const ModList& modList) {
     return lines;
 }
 
+// Official masters are implicitly active in Skyrim, including profiles imported
+// without '*' markers. Export that effective state even before UI reconciliation.
+static QStringList activePluginOrder(const Profile& profile, const QString& gameDir,
+                                     const QString& overwriteDir, bool populateMods,
+                                     const QStringList& excludedPlugins) {
+    QStringList order;
+    QSet<QString> seen;
+    const auto& plugins = profile.pluginList();
+    QSet<QString> available, excluded;
+    auto indexPlugins = [&](const QString& folder) {
+        if (folder.isEmpty()) return;
+        for (const QString& file : QDir(folder).entryList(QDir::Files))
+            if (file.endsWith(".esm", Qt::CaseInsensitive) || file.endsWith(".esp", Qt::CaseInsensitive)
+                || file.endsWith(".esl", Qt::CaseInsensitive)) available.insert(file.toLower());
+    };
+    indexPlugins(gameDir + "/Data");
+    indexPlugins(overwriteDir);
+    if (populateMods)
+        for (const auto& mod : profile.modList())
+            if (mod.enabled && mod.type == EntryType::Mod)
+                indexPlugins(stagingPathFor(AppConfig::instance().stagingDir(), mod) + "/Data");
+    for (const auto& filename : excludedPlugins) excluded.insert(filename.toLower());
+    auto usable = [&](const QString& filename) {
+        return available.contains(filename.toLower()) && !excluded.contains(filename.toLower());
+    };
+    const QStringList installed = QDir(gameDir + "/Data").entryList(QDir::Files);
+    for (const QString& official : PluginScanner::officialPlugins(gameDir)) {
+        QString filename;
+        for (int i = 0; i < plugins.count(); ++i)
+            if (plugins.at(i).filename.compare(official, Qt::CaseInsensitive) == 0)
+                filename = plugins.at(i).filename;
+        if (filename.isEmpty())
+            for (const QString& file : installed)
+                if (file.compare(official, Qt::CaseInsensitive) == 0) filename = file;
+        if (!filename.isEmpty() && usable(filename) && !seen.contains(filename.toLower())) {
+            order << filename;
+            seen.insert(filename.toLower());
+        }
+    }
+    for (int i = 0; i < plugins.count(); ++i) {
+        const auto& plugin = plugins.at(i);
+        if ((plugin.enabled || plugin.isOfficial) && usable(plugin.filename)
+            && !seen.contains(plugin.filename.toLower())) {
+            order << plugin.filename;
+            seen.insert(plugin.filename.toLower());
+        }
+    }
+    return order;
+}
+
 // Populate <fakeMo2Dir>/mods + profiles/solero/modlist.txt from the active
 // profile so MO2 mode can detect inter-mod conflicts. PGPatcher-only.
 static bool populateMo2Instance(const Profile& profile,
                                 const QString& stagingDir,
+                                const QStringList& activePlugins,
                                 const QString& modsDir,
                                 const QString& profDir,
                                 QString* error) {
@@ -102,9 +155,7 @@ static bool populateMo2Instance(const Profile& profile,
     // 5. plugins.txt - PGPatcher/PGLib references it. MO2 marks active plugins with
     //    a leading '*'. Mirror loadorder.txt's enabled-plugin set/order.
     QStringList plugins;
-    const PluginList& pl = profile.pluginList();
-    for (int i = 0; i < pl.count(); ++i)
-        if (pl.at(i).enabled) plugins << ("*" + pl.at(i).filename);
+    for (const QString& filename : activePlugins) plugins << ("*" + filename);
     if (!atomicWrite(profDir + "/plugins.txt",
                      plugins.join("\n").toUtf8() + (plugins.isEmpty() ? "" : "\n")))
         return fail("Could not write plugins.txt");
@@ -116,7 +167,9 @@ bool writeFakeMo2(const Profile& profile,
                   const QString& gameDir,
                   const QString& fakeMo2Dir,
                   QString* error,
-                  bool populateMods) {
+                  bool populateMods,
+                  const QString& overwriteDir,
+                  const QStringList& excludedPlugins) {
     auto fail = [&](const QString& m) { if (error) *error = m; return false; };
 
     const QString fakeMo2 = fakeMo2Dir;
@@ -127,12 +180,7 @@ bool writeFakeMo2(const Profile& profile,
     if (!QDir().mkpath(modsDir)) return fail("Could not create " + modsDir);
     if (!QDir().mkpath(profDir)) return fail("Could not create " + profDir);
 
-    QStringList order;
-    const PluginList& pl = profile.pluginList();
-    for (int i = 0; i < pl.count(); ++i) {
-        const PluginEntry& e = pl.at(i);
-        if (e.enabled) order << e.filename;
-    }
+    const QStringList order = activePluginOrder(profile, gameDir, overwriteDir, populateMods, excludedPlugins);
     const QByteArray loadorder =
         (order.join('\n') + (order.isEmpty() ? "" : "\n")).toUtf8();
     if (!atomicWrite(profDir + "/loadorder.txt", loadorder))
@@ -146,11 +194,22 @@ bool writeFakeMo2(const Profile& profile,
         return fail("Could not write archives.txt");
 
     if (populateMods) {
-        // PGPatcher path: populate a real MO2 instance (mods/ symlinks +
-        // modlist.txt + plugins.txt) so MO2 mode detects inter-mod conflicts.
-        if (!populateMo2Instance(profile, AppConfig::instance().stagingDir(),
+        // MO2-aware patcher path: populate mods/ symlinks + modlist.txt +
+        // plugins.txt so the tool can resolve conflicts against Solero's order.
+        if (!populateMo2Instance(profile, AppConfig::instance().stagingDir(), order,
                                  modsDir, profDir, error))
             return false;
+
+        const QString targetOverwrite = fakeMo2 + "/overwrite";
+        const QFileInfo oldOverwrite(targetOverwrite);
+        if (oldOverwrite.isSymLink() || oldOverwrite.isFile()) {
+            QFile::remove(targetOverwrite);
+        } else if (oldOverwrite.isDir()) {
+            QDir(targetOverwrite).removeRecursively();
+        }
+        if (!overwriteDir.isEmpty() && QDir(overwriteDir).exists()
+            && !QFile::link(overwriteDir, targetOverwrite))
+            return fail("Could not link Solero's Overwrite folder into " + fakeMo2);
     } else if (!atomicWrite(profDir + "/modlist.txt", QByteArray())) {
         // Radium path: empty mods/ + empty modlist.txt (unchanged behavior).
         return fail("Could not write modlist.txt");

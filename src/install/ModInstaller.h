@@ -3,6 +3,7 @@
 #include <QString>
 #include <QStringList>
 #include <QList>
+#include <QMap>
 #include <memory>
 #include <functional>
 
@@ -32,6 +33,10 @@ struct InstallPrep {
     // wraps everything in a top-level folder (e.g. "Skyland AIO/fomod/..."),
     // so the wizard must resolve images against this, not extractDir.
     QString fomodBase;
+    // Accepted virtual file tree: archive-relative source -> game-relative target.
+    // Omitted files are excluded. An empty accepted map is never a valid install.
+    QMap<QString, QString> fileLayout;
+    bool fileLayoutReviewed = false;
     bool fullyExtracted = false;
     bool ok = false;
     QString errorMessage;
@@ -59,6 +64,7 @@ public:
                                     const QString& stagingFolderOverride = {});
     static void extractSubpaths(InstallPrep& prep, const QStringList& subpaths,
                                 const std::function<void(int)>& onProgress = {});
+    static bool extractFull(InstallPrep& prep, const std::function<void(int)>& onProgress = {});
 
     // Retroactively install a subset of FOMOD option files into an already-staged
     // mod without wiping it (used by the Patch Wizard). Extracts the needed source
@@ -66,6 +72,12 @@ public:
     static bool installOptionFiles(const QString& archivePath, const QString& modDir,
                                    const QList<FomodFile>& files,
                                    const std::function<void(int)>& onProgress = {});
+    // Look up an existing path under a known directory using Windows-style casing.
+    static QString resolveCaseInsensitive(const QString& base, const QString& rel);
+    // Copy installer choices into Data or the game root, in FOMOD priority order.
+    static bool copyFomodFiles(const QString& fomodBase, const QList<FomodFile>& files,
+                               const QString& modDir, bool gameRoot = false);
+    static bool isSafeRelPath(const QString& rel);
 private:
     static QString baseName(const QString& archivePath);
     // QTemporaryDir template rooted on the staging disk (not the small /tmp
@@ -73,19 +85,9 @@ private:
     static QString extractTmpTemplate();
     static bool moveNormalized(const QString& extractDir,
                                const QString& modDir,
-                               const InstallLayout& layout);
-    static QString resolveCaseInsensitive(const QString& base, const QString& rel);
-    // Reject FOMOD source/destination paths that would escape their base dir
-    // (zip-slip / path traversal): an absolute path or any ".." component.
-    // An empty path is safe (folder destination => Data root).
-    static bool isSafeRelPath(const QString& rel);
+                               const InstallLayout& layout,
+                               const QMap<QString, QString>* fileLayout = nullptr);
     static bool copyDirInto(const QString& srcDir, const QString& dstDir);
-    static bool extractFull(InstallPrep& prep, const std::function<void(int)>& onProgress = {});
-    // Copy FOMOD source->destination entries into modDir/Data, priority-ordered,
-    // last writer wins. fomodBase is the parent of the `fomod` folder. False if
-    // any entry was rejected, missing or failed to copy.
-    static bool copyFomodFiles(const QString& fomodBase, const QList<FomodFile>& files,
-                               const QString& modDir);
     // Locate the FOMOD config inside an extracted tree and return the archive root
     // (parent of the `fomod` folder). Falls back to extractDir if not found.
     static QString fomodBaseFor(const QString& extractDir);

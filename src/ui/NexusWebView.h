@@ -1,4 +1,6 @@
 #pragma once
+#include <QHash>
+#include <QPointer>
 #include <QWidget>
 #include <QUrl>
 
@@ -12,6 +14,8 @@ class QWebChannel;
 QT_END_NAMESPACE
 
 namespace solero {
+
+class NexusCollectionGrid;
 
 // Receives the credentials the sign-in page's JS hands back when the user submits
 // the form. Registered on the web channel only while a sign-in page is open, so
@@ -37,12 +41,14 @@ public:
     // Open a URL in a fresh tab and raise it. Used to jump straight to the
     // personal API-key page from the "Connect to Nexus" Settings button.
     void openUrl(const QUrl& url);
+    void openCollections();
 
     // The personal API-key page (login cookie persists in this profile).
     static QUrl apiKeyUrl();
 
 signals:
     void nxmRequested(const QString& url);
+    void collectionRequested(const QString& url);
     // A file the website downloaded itself (the plain "Download" button, not the
     // nxm one) has landed in the downloads folder. Carries whatever Nexus identity
     // could be recovered so the owner can write the sidecar.
@@ -58,6 +64,7 @@ private:
     QWebEngineView* createTabView(bool foreground);
     QWebEngineView* addTab(const QUrl& url);
     void loadAddress();
+    void openCollectionWebsite(const QString& game);
     void refreshNav();
     static QUrl homepageUrl();
     static QUrl signInUrl();
@@ -74,6 +81,8 @@ private:
 
     QWebEngineProfile* m_profile = nullptr;
     QTabWidget*        m_tabs = nullptr;
+    QHash<QString, QPointer<QWebEngineView>> m_collectionTabs;
+    QHash<QString, QPointer<NexusCollectionGrid>> m_collectionGrids;
     QLineEdit*         m_addr = nullptr;
     QToolButton*       m_back = nullptr;
     QToolButton*       m_fwd  = nullptr;

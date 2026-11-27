@@ -36,6 +36,11 @@ static QList<FomodFile> parseFiles(const QDomElement& filesEl) {
         f.destination = f.isFolder
             ? e.attribute("destination")
             : e.attribute("destination", e.attribute("source"));
+        // Windows FOMOD installers also use a single leading backslash to
+        // designate the Data root. Keep UNC paths and forward-slash absolute
+        // paths intact so the installer's path checks can still reject them.
+        if (f.destination.startsWith('\\') && !f.destination.startsWith("\\\\"))
+            f.destination.remove(0, 1);
         f.source.replace('\\', '/');
         f.destination.replace('\\', '/');
         f.priority = e.attribute("priority", "0").toInt();
@@ -135,7 +140,7 @@ bool FomodEngine::isStepVisible(int stepIndex, const Selection& sel) const {
     QDomDocument doc; doc.setContent(xml);
     FomodCondition c = FomodCondition::parse(doc.documentElement());
     return c.evaluate(flagsFor(sel),
-                      [this](const QString& f){ return filePresent(f); });
+                      [this](const QString& f){ return filePresent(f); }, m_fileState);
 }
 
 OptionType FomodEngine::effectiveType(const FomodOption& opt, const Selection& sel) const {
@@ -155,7 +160,7 @@ OptionType FomodEngine::effectiveType(const FomodOption& opt, const Selection& s
     for (QDomElement pat = patterns.firstChildElement("pattern"); !pat.isNull();
          pat = pat.nextSiblingElement("pattern")) {
         FomodCondition c = FomodCondition::parse(pat.firstChildElement("dependencies"));
-        if (c.evaluate(flags, present)) {
+        if (c.evaluate(flags, present, m_fileState)) {
             QDomElement t = pat.firstChildElement("type");
             if (!t.isNull()) {
                 const QString n = t.attribute("name");
@@ -190,7 +195,7 @@ QList<FomodFile> FomodEngine::collectFiles(const Selection& sel) const {
         for (QDomElement pat = patterns.firstChildElement("pattern"); !pat.isNull();
              pat = pat.nextSiblingElement("pattern")) {
             FomodCondition c = FomodCondition::parse(pat.firstChildElement("dependencies"));
-            if (c.evaluate(flags, present))
+            if (c.evaluate(flags, present, m_fileState))
                 out.append(parseFiles(pat.firstChildElement("files")));
         }
     }

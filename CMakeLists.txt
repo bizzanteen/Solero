@@ -55,6 +55,7 @@ find_package(Qt6 REQUIRED COMPONENTS Core Widgets Network Xml Svg Test Concurren
 # The variables propagate to the tests/ subdirectory (added below) so its
 # test_SaveFile target compiles SaveFile.cpp with the same feature macros.
 find_package(ZLIB)
+find_package(BZip2 QUIET)
 # LZ4 may live in the Homebrew cellar (not on the default search path); hint at it.
 find_library(LZ4_LIBRARY NAMES lz4 liblz4
   HINTS /home/linuxbrew/.linuxbrew/lib /usr/lib64 /usr/lib)
@@ -153,6 +154,7 @@ set(SOLERO_SOURCES
   src/ui/DownloadsTab.cpp
   src/ui/DataTab.cpp
   src/ui/ConflictsTab.cpp
+  src/ui/InstallLayoutDialog.cpp
   src/ui/FileEditorDialog.cpp
   src/ui/ModFileTree.cpp
   src/ui/YamlHighlighter.cpp
@@ -168,8 +170,10 @@ set(SOLERO_SOURCES
   src/install/ArchiveLocator.cpp
   src/install/DataDirDetector.cpp
   src/install/ModInstaller.cpp
+  src/install/InstallSessionManager.cpp
   src/fomod/FomodCondition.cpp
   src/fomod/FomodEngine.cpp
+  src/fomod/FomodSession.cpp
   src/fomod/FomodChoiceRecall.cpp
   src/fomod/FomodScanner.cpp
   src/patch/PatchScanner.cpp
@@ -190,14 +194,21 @@ set(SOLERO_SOURCES
   src/nexus/DownloadManager.cpp
   src/nexus/DownloadWorker.cpp
   src/ui/NexusWebView.cpp
+  src/ui/NexusCollectionGrid.cpp
   src/nexus/NexusCredentials.cpp
   src/ui/ToolSetupWizard.cpp
+  src/ui/ToolUpdatesDialog.cpp
   src/ui/ToolsManagerDialog.cpp
   src/ui/ThemeAdapter.cpp
   src/ui/ThemeAdapter.h
   src/install/DependencyChecker.cpp
   src/install/PluginScanner.cpp
   src/install/PluginFlagEditor.cpp
+  src/collections/CollectionPlan.cpp
+  src/collections/CollectionFiles.cpp
+  src/collections/CollectionProfile.cpp
+  src/ui/CollectionPreviewDialog.cpp
+  src/ui/CollectionInstall.cpp
   src/import/Mo2Importer.cpp
   src/io/ProfileManifest.cpp
   src/wabbajack/WabbajackEngine.cpp
@@ -208,6 +219,21 @@ add_executable(solero ${SOLERO_SOURCES})
 target_include_directories(solero PRIVATE src ${CMAKE_BINARY_DIR}/include ${SOLERO_SAVE_INCLUDES})
 target_compile_definitions(solero PRIVATE ${SOLERO_SAVE_DEFS})
 target_link_libraries(solero PRIVATE Qt6::Core Qt6::Widgets Qt6::Network Qt6::Xml Qt6::Svg Qt6::Concurrent Qt6::WebEngineWidgets Qt6::WebChannel libloot::libloot ${SOLERO_SAVE_LIBS})
+if(BZip2_FOUND)
+  target_compile_definitions(solero PRIVATE SOLERO_HAVE_BZIP2)
+  target_link_libraries(solero PRIVATE BZip2::BZip2)
+endif()
+
+
+# Every successful local app build publishes the executable used by the shortcut.
+# Publishing after linking keeps failed builds from replacing the launch target.
+add_custom_command(TARGET solero POST_BUILD
+  COMMAND ${CMAKE_COMMAND}
+    "-DSOLERO_EXECUTABLE=$<TARGET_FILE:solero>"
+    "-DSOLERO_LAUNCH_LINK=${CMAKE_CURRENT_SOURCE_DIR}/build-latest"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/publish-build.cmake"
+  COMMENT "Updating Solero shortcut to the completed build"
+  VERBATIM)
 
 # ── Install rules (for Flatpak / AppImage / `cmake --install`) ────────────────
 # App id is reverse-DNS after the GitHub owner (github.com/bizzanteen/Solero).

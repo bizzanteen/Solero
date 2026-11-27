@@ -97,6 +97,12 @@ maximized:
 ./run-solero.sh
 ```
 
+Each successful build of the `solero` target updates `build-latest` to that
+executable. The desktop shortcut and `run-solero.sh` use this shared target, so
+building in another local build directory also updates what the shortcut opens.
+Failed builds leave the previous executable selected. An already running Solero
+instance must be closed and reopened to use a new build.
+
 ### The setup wizard
 
 The first launch walks you through four things:
@@ -193,16 +199,46 @@ When a mod ships a scripted FOMOD installer, Solero shows the option wizard (rad
 checkbox choices with preview images). It remembers your selections, so a later Reinstall
 (FOMOD) starts from the choices you made before.
 
+### Reviewing an archive's file layout
+
+For Skyrim archives with wrapper folders or an unrecognized layout, Install and
+Reinstall show **Review mod file layout** before writing staged files. Ordinary
+Data-relative packages are normalized automatically, including standalone BSA files.
+
+The tree previews the game installation folder. Drag files or folders to rearrange
+them; folders with matching names merge, and replacing files asks first. Select a
+folder and choose **Set as Data folder** to install its contents inside Data. The
+context menu also provides rename, new-folder, and include/exclude actions. Uncheck
+files you do not want. **Suggested layout** and **Original archive** reset the tree.
+
+The status updates as you edit. Unknown layouts require an explicit choice to
+install anyway; duplicate destinations and invalid paths must be resolved first.
+Valid layouts show **Data structure looks correct** in green with a matching
+tree border; invalid layouts show red validation and an explanation. Selecting a
+Data directory focuses the tree on **<Data>**. **Unset <Data> directory** restores
+the surrounding folders while retaining moves, renames and checkbox selections.
+The context menu offers read-only text/image previews and expand/collapse controls.
+Original archive paths can be shown as a second column when needed.
+Nothing is moved until Install is accepted, and Cancel preserves the existing mod
+on a reinstall. Scripted FOMODs continue to use their option wizard; the layout
+editor is used if their config cannot be parsed and a manual install is needed.
+
 ## Versions & updates
 
 Installing a newer version of a mod offers Replace, Keep Both, or Rename. Keep Both turns
 the version cell into a dropdown so you can flip between installed versions without
 reinstalling. Mods with a known Nexus ID show an update flag when a newer file is out, and
-Update Mod fetches it. Check the whole list at once with F5.
+Update Mod fetches it. Right-click a Nexus-linked mod and choose **Check for update**
+to check that mod without downloading anything. Check the whole list at once with F5.
 
 Because Solero tracks the mod-to-Nexus link by (mod id, file id), redownloading an archive
 updates the existing mod rather than creating a duplicate, and a mod's optional or update
-files are grouped under it instead of scattered across the list.
+files are grouped under it instead of scattered across the list. Solero uses the
+individual file's Nexus title (or its cleaned archive name) to label each sub-file,
+so a plugin update can appear as `Main Mod - Update for Plugin` beneath its main mod.
+Optional files can have their own version numbers without becoming versions of the
+main mod. Author-declared replacements still follow the version-update path, and
+reinstalling a file preserves its chosen name.
 
 ## Plugins & load order
 
@@ -316,9 +352,62 @@ clutter in `Data`.
 - The built-ins ([Patch Wizard](#patch-wizard), [BethINI](#ini-files-bethini), and Full
   Redeploy) live in the Tools menu.
 
+**Landscape Fixer** is available in **Add Tool** with its own official icon. Solero prepares the current
+profile's mod list and a dedicated **Landscape Fixer Output** folder for it. It
+combines the snow and blending work previously handled by Snow Fixer and AutoBlend;
+disable their old output mods when switching to Landscape Fixer. Run it before
+PGPatcher and LOD generation.
+
+AnvilLOD uses a generated MO2-compatible profile named **solero**, built from the
+active Solero profile when launched. Its generated instance lives under Solero's
+application data rather than the tool installation, so updating AnvilLOD does not
+remove it. Source paths and the output folder are refreshed without resetting
+LOD quality, grass density or tree settings.
+
 The tools manager lists your registered tools with their icons and lets you add, edit, or
 remove them. Tools are per-profile, so a profile built around a different game or a
 different toolchain keeps its own set.
+
+In **Manage Tools**, use **Check for Updates** to open the update list. Checking
+never installs anything. Each row shows **Installed → Available** versions; select
+the tools you want and click **Update Selected** to install them. Bulk updates show
+a separate progress bar and result for every tool, and continue if one tool fails.
+Solero validates each downloaded release before replacing its installation.
+
+Previous installations and settings remain in uniquely named `.backup-...` folders
+beside the tools; copy settings from there if needed. Solero reads saved release
+versions or Windows executable version resources where available. If an installed
+version cannot be determined, the row shows **Not recorded** and is not selected by
+default. Alpha and beta releases are compared with their release labels, and
+bundled tools such as TexGen are checked and updated with their owning DynDOLOD
+installation. Nexus checks need a connected account, and direct Nexus downloads require
+Premium. Custom tools, manually distributed tools, and tools installed outside
+Solero's managed folder must be updated manually.
+
+xLODGen updates use the author's official GitHub beta releases. Older installations
+may show an xEdit engine version with **beta not recorded**; the engine version is
+not the beta release number. Select the tool explicitly to install the latest beta
+once. Solero records that beta release for subsequent update checks.
+
+Select a tool in **Manage Tools** to change **Disable output mods while this tool
+runs**. This per-tool, per-profile setting temporarily disables its assigned output
+mod and redeploys before launch, keeping the generated files. Temporarily disabled
+outputs are re-enabled and redeployed when the tool closes. Existing tools keep their
+built-in defaults until you change the checkbox. Tools without an output mod have
+this setting disabled.
+
+If deployment is already pending when you launch a tool, Solero excludes the
+required outputs first, then deploys the pending changes and filtered inputs in
+one pass. It does not deploy the full list before removing those outputs.
+
+For PGPatcher this defaults to disabling its own output plus **DynDOLOD Output**
+and **TexGen Output** before deployment and fake-MO2 input generation. Their files
+are kept. Only outputs enabled before the run are restored afterwards; outputs
+you already disabled remain disabled. Solero automatically redeploys the restored
+outputs when the tool closes. Progress messages name the affected mods, explain
+why they are temporarily excluded, and show when they are being restored.
+The checkbox tooltip lists these additional
+outputs, and unchecking it opts out for that tool.
 
 ![The tools manager: registered external tools with add, edit, and remove buttons.](images/tools-manager.png)
 
@@ -475,6 +564,9 @@ The tools it exposes include:
 - `get_profile_summary` for an overview of the active profile.
 - `enable_mod` to enable or disable a mod.
 - `move_mod` to change a mod's priority in the list.
+- `repair_nexus_mod` to download a Nexus file through Solero and install it into an
+  existing mod entry, and `repair_status` to track that operation. Pass the Nexus game
+  domain from the archive metadata; imported lists can include mods from another game.
 - `list_loot_rules`, `set_loot_rule` and `delete_loot_rule` to read and edit the profile's
   LOOT rules without opening the userlist file.
 - `sort_plugins` to run a LOOT sort and get the resulting order back.
@@ -491,6 +583,15 @@ Every change made through the server is recorded as an AI transaction, and two m
 make that safe: `list_ai_transactions` shows what an assistant has done, and `ai_revert`
 undoes any of those transactions. So automated edits stay reviewable and reversible. An
 assistant can help you tidy a load order, and you can roll back anything you don't like.
+Nexus repair downloads use the API key configured in Solero and may require Nexus Premium.
+`prepare_mod_install` and `prepare_nexus_install` create an installation session. For a
+FOMOD, inspect the returned steps, installed-file states, descriptions, and option ids,
+then call `mod_install_session` with `action=choose` as needed. For a simple archive,
+review its proposed paths and submit the accepted mapping with `action=layout`. Poll with
+`action=get`, commit with `action=commit`, or discard the session with `action=cancel`.
+The installer writes into Solero's staging area and updates the active profile; deploy
+the profile afterward to apply the new files to the game. Updating an existing mod uses
+a complete candidate staging folder and keeps a backup of the previous folder.
 Build and run the server from `mcp/solero-mcp` (`go build ./cmd/server`) and point your
 MCP client at it.
 
@@ -534,3 +635,61 @@ rebuilds it properly.
 
 If something looks wrong after an update, try Undeploy then Deploy, or `Tools > Full
 Redeploy`, to re-assert a clean set of hardlinks.
+
+### Custom mod flags
+
+Select one or more mods, right-click, and use **Custom flags → Add flag...** to
+assign a named flag. Existing flags in that menu can be checked or unchecked for
+the selection. Flags appear in the Flags column tooltip and are saved per profile.
+Use **Flag: <name>** or **Any custom flag** in the flag filter alongside name,
+state, and category filters. Selecting a parent category includes its nested
+subheadings; filtering retains matching mods and their ancestor headings.
+
+### ACMOS Road Generator
+
+Use **Tools → Add Tool → ACMOS Road Generator** to download the current Windows
+release from Nexus (mod 79205) and run it through Proton. Solero creates an
+**ACMOS Road Generator Output** mod and supplies its Data folder as the output.
+The input defaults to the active profile's xLODGen Output when available; an
+explicit `-l:` argument in Edit Tool takes precedence. Generate terrain LOD with
+xLODGen first. In ACMOS select **Paths Only** when using FOLIP, or the roads
+option appropriate to your map setup. Generation starts when you click Generate.
+Deploy the resulting output after generation to use it in game.
+
+### DynDOLOD output
+
+Solero passes the active game's Data path and the selected **DynDOLOD Output**
+mod's staging Data folder to DynDOLOD on every launch. This also applies to
+existing tool entries and follows profile or staging-folder changes. The previous
+output is removed from deployment before generation, while its staged files are
+retained. Save and Exit in DynDOLOD, then deploy the output mod. The generated
+`DynDOLOD.esm`, `DynDOLOD.esp`, `Occlusion.esp`, meshes, textures and SKSE data all
+belong to this output mod. TexGen remains a separate tool and output.
+
+### AnvilLOD
+
+Choose **Tools > Add Tool > AnvilLOD** to install the current Nexus tool package
+(mod 194477). Solero uses the author's icon and runs `AnvilLOD.App.exe` through
+Proton. Setup installs the .NET runtime/SDK required by the framework-dependent
+app. Archived Nexus files are excluded from automatic tool downloads.
+
+At launch Solero configures AnvilLOD's **Data folder** source with the active
+game's deployed Data, live Plugins.txt, and a managed **AnvilLOD Output** folder.
+Existing LOD settings are preserved. The previous AnvilLOD output is removed from
+deployment before a run, and the output mod is re-enabled and redeployed when the
+tool closes. This does not switch off a separate DynDOLOD output automatically.
+
+Run TexGen first and keep its output and required LOD resources enabled. Adding
+the tool does not replace existing LOD. Before switching an existing save from
+DynDOLOD, follow the author's migration instructions on the AnvilLOD page.
+
+### Rerunning existing Synthesis groups
+
+Launch Synthesis from Solero to collect generated output. Before launch, Solero
+detaches the deployed ESP/ESM/ESL files named by the configured Synthesis groups,
+including numbered split outputs. Changed plugins are collected into the tool's
+output mod; the previous deployed files are restored until the next deployment.
+This protects the original staged outputs when rerunning a bundled pipeline.
+Patcher-specific asset output paths (for example IED meshes) should point to the
+Synthesis output mod's Data folder. Keep Synthesis group order aligned with the
+corresponding plugin order, and deploy the output mod after generation.

@@ -375,7 +375,10 @@ QHash<QString, QString> DeployEngine::computeWinners(const Profile& profile) con
         if (modRoot.isEmpty() || !QDir(modRoot).exists()) return;
         const auto hiddenIt = m_hiddenFiles.constFind(modId);
         const bool hasHidden = hiddenIt != m_hiddenFiles.constEnd();
-        QDirIterator it(modRoot, QDir::Files | QDir::NoDotAndDotDot,
+        // Mod content can intentionally live below dot-prefixed directories.
+        // Sentinel's FOMOD, for example, puts selected NPC outfit INIs below
+        // SkyPatcher/npc/.NPCs; these are game content, not Solero metadata.
+        QDirIterator it(modRoot, QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden,
                         QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
         while (it.hasNext()) {
             const QString srcPath = it.next();
@@ -421,7 +424,7 @@ int DeployEngine::deployMod(const ModEntry& mod,
     if (!QDir(modRoot).exists()) return 0;
 
     int failures = 0;
-    QDirIterator it(modRoot, QDir::Files | QDir::NoDotAndDotDot,
+    QDirIterator it(modRoot, QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden,
                     QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
     while (it.hasNext()) {
         QString srcPath = it.next();
@@ -592,7 +595,7 @@ int DeployEngine::applyWinnerOverrides(Profile& profile,
         QString srcPath;
         QString sourceRel;
         const QString wantedDest = routeRelativePath(AppConfig::instance().gameType(), relPath);
-        QDirIterator sourceIt(modRoot, QDir::Files | QDir::NoDotAndDotDot,
+        QDirIterator sourceIt(modRoot, QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden,
                               QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
         while (sourceIt.hasNext()) {
             const QString candidate = sourceIt.next();
@@ -749,7 +752,7 @@ bool DeployEngine::undeploy(const QString& gameDir, const std::function<void(int
     // its game-dir slot (overwriting the just-removed deployed file's place),
     // then tear down the backup tree.
     if (QDir(backupRoot).exists()) {
-        QDirIterator bit(backupRoot, QDir::Files | QDir::NoDotAndDotDot,
+        QDirIterator bit(backupRoot, QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden,
                          QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
         while (bit.hasNext()) {
             QString backupPath = bit.next();
@@ -794,7 +797,7 @@ int DeployEngine::sweepStagingOrphans(const QString& gameDir, const QString& bac
     if (!m_overwriteDir.isEmpty() && QDir(m_overwriteDir).exists())
         ownedRoots << m_overwriteDir;
     for (const QString& root : ownedRoots) {
-        QDirIterator it(root, QDir::Files | QDir::NoDotAndDotDot,
+        QDirIterator it(root, QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden,
                         QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
         while (it.hasNext()) {
             it.next();
@@ -818,7 +821,7 @@ int DeployEngine::sweepStagingOrphans(const QString& gameDir, const QString& bac
     //    mid-walk. Never descend the backup tree.
     QStringList orphans;
     {
-        QDirIterator it(normGameDir, QDir::Files | QDir::NoDotAndDotDot,
+        QDirIterator it(normGameDir, QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden,
                         QDirIterator::Subdirectories);
         while (it.hasNext()) {
             const QString p = it.next();
@@ -908,7 +911,7 @@ int DeployEngine::sweepUndeployedModOrphans(const Profile& profile,
         const QString root = QDir::cleanPath(m_stagingRoot + "/" + folder);
         if (deployedRoots.contains(root)) continue;
 
-        QDirIterator it(root, QDir::Files | QDir::NoDotAndDotDot,
+        QDirIterator it(root, QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden,
                         QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
         while (it.hasNext()) {
             const QString srcPath = it.next();

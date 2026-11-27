@@ -15,6 +15,16 @@ private:
     }
 
 private slots:
+    void detectsManagedBundlesAndRejectsSymlinkEscapes() {
+        QTemporaryDir root, outside;
+        touch(root.path() + "/dyndolod/TexGenx64.exe");
+        QCOMPARE(managedToolDirectory(root.path(), root.path() + "/dyndolod/TexGenx64.exe"),
+                 root.path() + "/dyndolod");
+        touch(outside.path() + "/Tool.exe");
+        QVERIFY(QFile::link(outside.path() + "/Tool.exe", root.path() + "/dyndolod/Tool.exe"));
+        QVERIFY(managedToolDirectory(root.path(), root.path() + "/dyndolod/Tool.exe").isEmpty());
+        QVERIFY(managedToolDirectory(root.path(), outside.path() + "/Tool.exe").isEmpty());
+    }
     void exactMatch() {
         QTemporaryDir d;
         touch(d.path() + "/ESLifier.exe");

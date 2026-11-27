@@ -29,6 +29,8 @@ static QJsonObject toJson(const Executable& e) {
     o["protonVersion"]=e.protonVersion; o["winePrefix"]=e.winePrefix;
     o["runThroughDeployer"]=e.runThroughDeployer; o["isPrimary"]=e.isPrimary;
     o["isCapturingOutput"]=e.isCapturingOutput; o["outputModId"]=e.outputModId;
+    if (e.clearsOutputBeforeRun.has_value())
+        o["clearsOutputBeforeRun"] = *e.clearsOutputBeforeRun;
     o["iconPath"]=e.iconPath;
     QJsonArray acts;
     for (const auto& a : e.extraActions) {
@@ -40,6 +42,8 @@ static QJsonObject toJson(const Executable& e) {
 }
 static Executable fromJson(const QJsonObject& o) {
     Executable e;
+    if (o["clearsOutputBeforeRun"].isBool())
+        e.clearsOutputBeforeRun = o["clearsOutputBeforeRun"].toBool();
     e.id=o["id"].toString(); e.name=o["name"].toString(); e.binaryPath=o["binaryPath"].toString();
     e.workingDir=o["workingDir"].toString(); e.arguments=o["arguments"].toString();
     e.runtime=(o["runtime"].toString()=="proton")?RuntimeType::Proton:RuntimeType::Native;
@@ -47,6 +51,8 @@ static Executable fromJson(const QJsonObject& o) {
     e.runThroughDeployer=o["runThroughDeployer"].toBool(false); e.isPrimary=o["isPrimary"].toBool(false);
     e.isCapturingOutput=o["isCapturingOutput"].toBool(false); e.outputModId=o["outputModId"].toString();
     e.iconPath=o["iconPath"].toString();
+    if (e.id == "landscapefixer" && e.iconPath == ":/icons/tools/autoblend.png")
+        e.iconPath = ":/icons/tools/landscapefixer.ico";
     for (const auto& v : o["extraActions"].toArray()) {
         auto ao=v.toObject(); ToolAction a;
         a.label=ao["label"].toString(); a.binaryPath=ao["binaryPath"].toString();

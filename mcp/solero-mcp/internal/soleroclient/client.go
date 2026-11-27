@@ -126,3 +126,19 @@ func (c *Client) DeleteLootRule(plugin, ruleType, target string) (map[string]any
 func (c *Client) SortPlugins(force bool) (map[string]any, error) {
 	return c.call(map[string]any{"action": "sort_plugins", "force": force})
 }
+
+func (c *Client) RepairNexusMod(targetModID, nexusModID, fileID, game string) (map[string]any, error) {
+	return c.call(map[string]any{
+		"action": "repair_nexus_mod", "targetModId": targetModID,
+		"nexusModId": nexusModID, "fileId": fileID, "game": game,
+	})
+}
+
+func (c *Client) RepairStatus(requestID string) (map[string]any, error) {
+	return c.call(map[string]any{"action": "repair_status", "requestId": requestID})
+}
+
+func (c *Client) Install(action string, args map[string]any) (map[string]any, error) {
+	args["action"] = action
+	return c.call(args)
+}

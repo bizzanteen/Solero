@@ -4,6 +4,7 @@
 #include <QDateTime>
 #include <QList>
 #include <QMap>
+#include <optional>
 
 namespace solero {
 
@@ -107,6 +108,8 @@ struct Executable {
     // Tool-mode only
     bool isCapturingOutput = false;
     QString outputModId;     // if isCapturingOutput; empty = Overwrite
+    // Unset retains the catalog default for existing and newly installed tools.
+    std::optional<bool> clearsOutputBeforeRun;
     // Extra capture roots (relative to gameDir, or absolute) walked alongside Data
     // when isCapturingOutput is set - e.g. "DynDOLOD_Output" for DynDOLOD, or an
     // xEdit root log dir. Empty = capture Data only (unchanged behavior).

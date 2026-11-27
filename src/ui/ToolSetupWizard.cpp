@@ -22,6 +22,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileDialog>
 #include <QUuid>
 #include <QIcon>
 #include <QPixmap>
@@ -434,6 +435,18 @@ ToolSetupWizard::ToolSetupWizard(QWidget* parent, ToolStore* store,
         // if a disabled item somehow became the current selection.
         if (isInstalled(p->id, p->name)) return;
 
+        QString manualExe;
+        if (p->source == ToolSource::Manual) {
+            manualExe = QFileDialog::getOpenFileName(this,
+                "Select " + p->exeRelPath + " from the extracted official download",
+                AppConfig::instance().toolsDir(), "Windows executables (*.exe)");
+            if (manualExe.isEmpty()) return;
+            if (QFileInfo(manualExe).fileName().compare(p->exeRelPath, Qt::CaseInsensitive) != 0) {
+                QMessageBox::warning(this, "Set Up Tool", "Select " + p->exeRelPath + ".");
+                return;
+            }
+        }
+
         const QString downloadsDir = AppConfig::instance().downloadsDir();
         const QString toolsRoot = AppConfig::instance().toolsDir();
 
@@ -475,7 +488,13 @@ ToolSetupWizard::ToolSetupWizard(QWidget* parent, ToolStore* store,
 
         prog.setMessage("Downloading " + p->name + "\xe2\x80\xa6");
         prog.pump();
-        auto res = ToolDownloader::fetch(*p, downloadsDir, toolsRoot, cb);
+        ToolDownloadResult res;
+        if (!manualExe.isEmpty()) {
+            res.ok = true;
+            res.exePath = manualExe;
+        } else {
+            res = ToolDownloader::fetch(*p, downloadsDir, toolsRoot, cb);
+        }
         if (!res.ok) {
             prog.close();
             QMessageBox::warning(this, "Set Up Tool",
@@ -534,12 +553,12 @@ ToolSetupWizard::ToolSetupWizard(QWidget* parent, ToolStore* store,
                 else if (!runtimeOk)      which = "the .NET runtime";
                 else                       which = "the .NET SDK";
                 QMessageBox::warning(this, "Set Up Tool",
-                    "Synthesis was installed, but " + which + " could not be set up automatically. "
+                    p->name + " was installed, but " + which + " could not be set up automatically. "
                     "To fix this, open a terminal and run:\n\n"
                     "protontricks " + AppConfig::gameAppId(AppConfig::instance().gameType())
                     + " dotnetdesktop8\n\n"
                     "Then download the .NET SDK (win-x64) from microsoft.com and install it via the same Proton bottle. "
-                    "Synthesis may not build patchers until both are in place.");
+                    "The tool may not work until both are in place.");
             }
         }
 

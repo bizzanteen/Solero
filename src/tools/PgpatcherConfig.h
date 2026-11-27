@@ -19,7 +19,7 @@ QString winePath(const QString& native);
 //   params.modmanager.type = 2 (MO2),
 //   params.modmanager.mo2instancedir   = winePath(fakeMo2Dir),
 //   params.modmanager.mo2useloosefileorder = true
-//   params.output.dir      = winePath(outputDir) (the mod root, not /Data)
+//   params.output.dir      = winePath(outputDir) (the output mod's Data folder)
 // params.output.pluginlang ("English") and params.output.zip (false) are filled
 // in only if absent, so a user's prior choice is never clobbered.
 QJsonObject buildSettings(const QJsonObject& existing,

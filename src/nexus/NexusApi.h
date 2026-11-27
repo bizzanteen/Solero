@@ -12,6 +12,10 @@ class NexusApi {
 public:
     static constexpr const char* kDefaultGame = "skyrimspecialedition";
 
+    struct CollectionArchive { int revision = 0; QString url, error; };
+    static CollectionArchive collectionArchive(const QString& slug, int revision,
+                                               const QString& game);
+
     struct ModInfo { bool ok = false; QString version, name, endorseStatus; };
     static ModInfo modInfo(const QString& modId, const QString& game = kDefaultGame);
 
@@ -57,14 +61,14 @@ public:
     struct ModDetails { bool ok = false; QString modId, name, summary, description, pictureUrl, author, version, endorseStatus; int endorsements = 0; bool adult = false; };
     static ModDetails modDetails(const QString& modId, const QString& game = kDefaultGame);
 
-    struct NexusFile { QString fileId, name, version, category, description; qint64 sizeKb = 0; };
+    struct NexusFile { QString fileId, name, version, category, description; qint64 sizeKb = 0; QString displayName; };
     static QList<NexusFile> files(const QString& modId, const QString& game = kDefaultGame);
 
     // The author's "this file replaces that one" links, from files.json's
     // file_updates. The only reliable way to tell which file on a page is the
     // update for the one that's installed. See nexus/FileSuccessor.h.
     struct FileUpdate { QString oldFileId, newFileId; };
-    struct FileList { QList<NexusFile> files; QList<FileUpdate> updates; };
+    struct FileList { QList<NexusFile> files; QList<FileUpdate> updates; QString error; };
     static FileList fileList(const QString& modId, const QString& game = kDefaultGame);
 
     // A mod's requirements (v2 GraphQL); empty on any failure. external means

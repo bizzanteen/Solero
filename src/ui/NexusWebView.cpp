@@ -1,4 +1,5 @@
 #include "NexusWebView.h"
+#include "NexusCollectionGrid.h"
 #include "core/AppConfig.h"
 #include "nexus/NexusApi.h"
 #include "app/Application.h"
@@ -173,6 +174,9 @@ NexusWebView::NexusWebView(QWidget* parent) : QWidget(parent) {
     m_fwd  = new QToolButton(this); m_fwd->setText("\xe2\x96\xb6");  m_fwd->setToolTip("Forward");
     auto* reload = new QToolButton(this); reload->setText("\xe2\x9f\xb3"); reload->setToolTip("Reload");
     auto* home   = new QToolButton(this); home->setText("\xe2\x8c\x82"); home->setToolTip("Nexus home");
+    auto* collections = new QToolButton(this);
+    collections->setText(tr("Collections"));
+    collections->setToolTip(tr("Browse Nexus collections for the current game"));
     m_addr = new QLineEdit(this);
     m_addr->setClearButtonEnabled(true);
     m_addr->setPlaceholderText("nexusmods.com\xe2\x80\xa6");
@@ -180,6 +184,7 @@ NexusWebView::NexusWebView(QWidget* parent) : QWidget(parent) {
     bar->addWidget(m_fwd);
     bar->addWidget(reload);
     bar->addWidget(home);
+    bar->addWidget(collections);
     bar->addWidget(m_addr, 1);
     v->addLayout(bar);
 
@@ -243,8 +248,15 @@ NexusWebView::NexusWebView(QWidget* parent) : QWidget(parent) {
     // Nav bar drives the current view
     connect(m_back, &QToolButton::clicked, this, [this]{ if (auto* vw = currentView()) vw->back(); });
     connect(m_fwd,  &QToolButton::clicked, this, [this]{ if (auto* vw = currentView()) vw->forward(); });
-    connect(reload, &QToolButton::clicked, this, [this]{ if (auto* vw = currentView()) vw->reload(); });
-    connect(home,   &QToolButton::clicked, this, [this]{ if (auto* vw = currentView()) vw->load(homepageUrl()); });
+    connect(reload, &QToolButton::clicked, this, [this] {
+        if (auto* vw = currentView()) vw->reload();
+        else if (auto* grid = qobject_cast<NexusCollectionGrid*>(m_tabs->currentWidget())) grid->refresh();
+    });
+    connect(home, &QToolButton::clicked, this, [this] {
+        if (auto* vw = currentView()) vw->load(homepageUrl());
+        else addTab(homepageUrl());
+    });
+    connect(collections, &QToolButton::clicked, this, &NexusWebView::openCollections);
     connect(m_addr, &QLineEdit::returnPressed, this, &NexusWebView::loadAddress);
 
     m_back->setEnabled(false);
@@ -430,10 +442,13 @@ QWebEngineView* NexusWebView::addTab(const QUrl& url) {
 void NexusWebView::refreshNav() {
     auto* vw = currentView();
     if (!vw) {
+        m_addr->clear();
+        m_addr->setEnabled(false);
         m_back->setEnabled(false);
         m_fwd->setEnabled(false);
         return;
     }
+    m_addr->setEnabled(true);
     if (!m_addr->hasFocus()) m_addr->setText(vw->url().toString());
     m_back->setEnabled(vw->history()->canGoBack());
     m_fwd->setEnabled(vw->history()->canGoForward());
@@ -452,5 +467,50 @@ void NexusWebView::openUrl(const QUrl& url) {
     addTab(url);
 }
 
+
+void NexusWebView::openCollections() {
+    const QString game = AppConfig::instance().gameType();
+    auto& grid = m_collectionGrids[game];
+    if (!grid) {
+        grid = new NexusCollectionGrid(game, m_tabs);
+        connect(grid, &NexusCollectionGrid::collectionRequested, this, &NexusWebView::collectionRequested);
+        connect(grid, &NexusCollectionGrid::websiteRequested, this, [this, game] { openCollectionWebsite(game); });
+        m_tabs->addTab(grid, tr("%1 Collections").arg(AppConfig::gameDisplayName(game)));
+    }
+    m_tabs->setCurrentWidget(grid);
+}
+
+void NexusWebView::openCollectionWebsite(const QString& game) {
+    const QString listingPath = QStringLiteral("/games/%1/collections").arg(game);
+    const QUrl listing(QStringLiteral("https://www.nexusmods.com") + listingPath);
+    auto& tab = m_collectionTabs[game];
+    if (!tab) {
+        tab = addTab(listing);
+        m_tabs->setTabText(m_tabs->indexOf(tab), tr("Collections"));
+        return;
+    }
+
+    m_tabs->setCurrentWidget(tab);
+    const auto isListing = [&](const QUrl& url) {
+        QString path = url.path();
+        if (path.endsWith('/')) path.chop(1);
+        return url.scheme() == "https" &&
+            (url.host() == "www.nexusmods.com" || url.host() == "nexusmods.com") &&
+            (path == listingPath || path == "/" + game + "/collections");
+    };
+    if (isListing(tab->url())) return;
+
+    // Preserve the listing URL and its search/filter state when coming back
+    // from a collection detail page.
+    auto* history = tab->history();
+    for (int index = history->currentItemIndex() - 1; index >= 0; --index) {
+        const auto item = history->itemAt(index);
+        if (isListing(item.url())) {
+            history->goToItem(item);
+            return;
+        }
+    }
+    if (!tab->page()->isLoading()) tab->load(listing);
+}
 
 } // namespace solero

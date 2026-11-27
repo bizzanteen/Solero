@@ -18,6 +18,16 @@ private slots:
         QCOMPARE(c.kind, InstallConflictKind::SameFile);
         QCOMPARE(c.targetEntryId, QString("a"));
     }
+    void supplementalFileIsGroupedDespiteDifferentVersion() {
+        ModList ml; ml.append(m("main", "100", "f1", "2.0"));
+        auto conflict = classifyInstallConflict(ml, "100", "patch", "0.5", true);
+        QCOMPARE(conflict.kind, InstallConflictKind::SiblingFile);
+        QCOMPARE(conflict.targetEntryId, QString("main"));
+        QCOMPARE(classifyInstallConflict(ml, "100", "f1", "2.0", true).kind,
+                 InstallConflictKind::SameFile);
+        QCOMPARE(classifyInstallConflict(ml, "999", "patch", "0.5", true).kind,
+                 InstallConflictKind::NoConflict);
+    }
     void differentVersionIsVersionConflict() {
         ModList ml; ml.append(m("a", "100", "f1", "1.0"));
         auto c = classifyInstallConflict(ml, "100", "f2", "2.0");

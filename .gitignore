@@ -1,5 +1,7 @@
 /build/
 /build-release/
+/build-latest
+/build-latest.*.tmp
 /build-*/
 /_deps/
 *.user

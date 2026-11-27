@@ -1,4 +1,5 @@
 #include "IPCServer.h"
+#include "install/InstallSessionManager.h"
 #include "core/Profile.h"
 #include "core/AppConfig.h"
 #include "core/FileUtil.h"
@@ -13,6 +14,8 @@
 #include <QJsonArray>
 #include <QLocalSocket>
 #include <QFile>
+#include <QRegularExpression>
+#include <QUuid>
 
 namespace solero {
 
@@ -26,8 +29,22 @@ QByteArray readFile(const QString& path) {
 } // namespace
 
 IPCServer::IPCServer(QObject* parent) : QObject(parent) {
+    m_installSessions = new InstallSessionManager(this);
+    connect(m_installSessions, &InstallSessionManager::installed, this, [this](const QString& id) {
+        emit installCompleted(id);
+        emit profileMutated();
+    });
     m_server = new QLocalServer(this);
     connect(m_server, &QLocalServer::newConnection, this, &IPCServer::onNewConnection);
+}
+
+void IPCServer::setActiveProfile(Profile* profile) {
+    m_profile = profile;
+    m_installSessions->setProfile(profile);
+}
+
+void IPCServer::setInstallBusyCheck(std::function<bool()> check) {
+    m_installSessions->setBusyCheck(std::move(check));
 }
 
 bool IPCServer::start(const QString& socketName) {
@@ -71,6 +88,12 @@ QByteArray IPCServer::handleRequest(const QByteArray& json) {
     if (e.error != QJsonParseError::NoError) return err("invalid json");
     auto req = doc.object();
     QString action = req["action"].toString();
+    if (QStringList{"prepare_install", "prepare_nexus_install", "get_install_session",
+                    "set_install_choices", "set_install_layout", "commit_install", "cancel_install"}.contains(action))
+        return QJsonDocument(m_installSessions->handle(action, req)).toJson(QJsonDocument::Compact);
+    if (m_installSessions->isInstalling() &&
+        QStringList{"ai_write", "enable_mod", "move_mod", "ai_revert", "sort_plugins", "repair_nexus_mod"}.contains(action))
+        return err("An installation is in progress; wait for it to finish");
     if (action == "list_mods")          return handleListMods(req);
     if (action == "list_plugins")       return handleListPlugins(req);
     if (action == "list_profiles")      return handleListProfiles(req);
@@ -84,7 +107,59 @@ QByteArray IPCServer::handleRequest(const QByteArray& json) {
     if (action == "set_loot_rule")      return handleSetLootRule(req);
     if (action == "delete_loot_rule")   return handleDeleteLootRule(req);
     if (action == "sort_plugins")       return handleSortPlugins(req);
+    if (action == "repair_nexus_mod")   return handleRepairNexusMod(req);
+    if (action == "repair_status")      return handleRepairStatus(req);
     return err("unknown action: " + action);
+}
+
+QByteArray IPCServer::handleRepairNexusMod(const QJsonObject& req) {
+    if (!m_profile) return err("no active profile");
+
+    const QString targetModId = req["targetModId"].toString().trimmed();
+    const QString nexusModId  = req["nexusModId"].toString().trimmed();
+    const QString fileId      = req["fileId"].toString().trimmed();
+    const QString game        = req["game"].toString().trimmed().toLower();
+    bool modIdOk = false, fileIdOk = false;
+    const qlonglong numericModId = nexusModId.toLongLong(&modIdOk);
+    const qlonglong numericFileId = fileId.toLongLong(&fileIdOk);
+    if (targetModId.isEmpty()) return err("target_mod_id is required");
+    if (!modIdOk || numericModId <= 0 || !fileIdOk || numericFileId <= 0)
+        return err("nexus_mod_id and file_id must be positive numeric Nexus IDs");
+    static const QRegularExpression gameDomain(QStringLiteral("^[a-z0-9]+$"));
+    if (!gameDomain.match(game).hasMatch())
+        return err("game must be a valid Nexus game domain");
+
+    const auto* target = m_profile->modList().findById(targetModId);
+    if (!target || target->type != EntryType::Mod)
+        return err("target_mod_id is not a mod in the active profile");
+
+    const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    updateRepairStatus(requestId, "resolving");
+    emit nexusRepairRequested(requestId, targetModId, nexusModId, fileId, game);
+
+    QJsonObject result;
+    result["requestId"] = requestId;
+    result["status"] = m_repairStatuses.value(requestId).value("status").toString("resolving");
+    if (m_repairStatuses.value(requestId).contains("error"))
+        result["error"] = m_repairStatuses.value(requestId).value("error");
+    return ok(result);
+}
+
+QByteArray IPCServer::handleRepairStatus(const QJsonObject& req) {
+    const QString requestId = req["requestId"].toString().trimmed();
+    if (requestId.isEmpty()) return err("request_id is required");
+    if (!m_repairStatuses.contains(requestId)) return err("unknown repair request");
+    return ok(m_repairStatuses.value(requestId));
+}
+
+void IPCServer::updateRepairStatus(const QString& requestId, const QString& status,
+                                   const QString& error) {
+    if (requestId.isEmpty()) return;
+    QJsonObject value;
+    value["requestId"] = requestId;
+    value["status"] = status;
+    if (!error.isEmpty()) value["error"] = error;
+    m_repairStatuses.insert(requestId, value);
 }
 
 QByteArray IPCServer::handleListMods(const QJsonObject&) {

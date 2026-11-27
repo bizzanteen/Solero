@@ -34,12 +34,21 @@
 #include "import/Mo2Importer.h"
 #include "io/ProfileManifest.h"
 #include "ui/WabbajackDialog.h"
+#include "ui/CollectionPreviewDialog.h"
+#include "ui/CollectionInstall.h"
 #include "ui/FomodWizard.h"
+#include "ui/InstallLayoutDialog.h"
 #include "fomod/FomodChoiceRecall.h"
 #include "ui/ProgressModal.h"
 #include "ui/ToolSetupWizard.h"
 #include "ui/ExecutableDialog.h"
 #include "ui/ToolsManagerDialog.h"
+#include "ui/ToolUpdatesDialog.h"
+#include "tools/ToolDownloader.h"
+#include "tools/AnvilLodConfig.h"
+#include "tools/ExeResolve.h"
+#include <QEventLoop>
+#include <QScopedValueRollback>
 #include "ui/NexusWebView.h"
 #include "ui/RequirementsDialog.h"
 #include "ui/NexusIdentifyDialog.h"
@@ -72,6 +81,7 @@
 #include <QtConcurrent/QtConcurrent>
 #include <QFutureWatcher>
 #include <QEventLoop>
+#include <QScopedValueRollback>
 #include <QTabWidget>
 #include <QStackedWidget>
 #include <QSplitter>
@@ -124,6 +134,7 @@
 #include <QPointer>
 #include <atomic>
 #include <QFile>
+#include <QSaveFile>
 #include <QCryptographicHash>
 #include <algorithm>
 #include <QDir>
@@ -153,6 +164,88 @@ static bool looksHumanReadable(const QString& s) {
         && !hasDrivePath
         && !s.contains(QLatin1String("exit code"), Qt::CaseInsensitive)
         && !s.contains(QLatin1String("errno"), Qt::CaseInsensitive);
+}
+
+// Translate a Linux path into a path visible to Wine. Prefer the most specific
+// mounted drive (usually X: for the user's home); Z: is the root-drive fallback.
+static QString winePathForHostPath(const QString& hostPath,
+                                   const QString& winePrefix) {
+    QString absolute = QFileInfo(hostPath).canonicalFilePath();
+    if (absolute.isEmpty()) absolute = QDir(hostPath).absolutePath();
+    absolute = QDir::cleanPath(absolute);
+
+    struct DriveRoot { QString letter; QString path; };
+    QList<DriveRoot> roots;
+    const QString dosDevices = winePrefix + "/pfx/dosdevices";
+    const QFileInfoList devices = QDir(dosDevices).entryInfoList(
+        QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+    for (const QFileInfo& device : devices) {
+        const QString name = device.fileName();
+        if (!QRegularExpression("^[A-Za-z]:$").match(name).hasMatch()) continue;
+        // Proton/umu remaps S: during startup. Its pre-launch target can be a
+        // Steam library, while the launched process sees a different directory.
+        // Use a persistent drive (X: or the Z: fallback) for tool arguments.
+        if (name.compare(QStringLiteral("s:"), Qt::CaseInsensitive) == 0) continue;
+        const QString root = device.canonicalFilePath();
+        if (!root.isEmpty()) roots.append({name.left(1).toUpper(), QDir::cleanPath(root)});
+    }
+    std::sort(roots.begin(), roots.end(), [](const DriveRoot& a, const DriveRoot& b) {
+        return a.path.size() > b.path.size();
+    });
+    for (const DriveRoot& root : roots) {
+        const bool isRoot = root.path == "/";
+        if (absolute != root.path && !absolute.startsWith(
+                isRoot ? root.path : root.path + "/")) continue;
+        QString relative = QDir(root.path).relativeFilePath(absolute);
+        relative.replace('/', '\\');
+        return root.letter + ":\\" + (relative == "." ? QString() : relative);
+    }
+    return {};
+}
+
+// Pandora otherwise writes generated HKX files over the deployed Skyrim Data
+// tree. Point its output at Solero's managed output mod before every run.
+static bool preparePandoraOutputPath(const QString& settingsPath,
+                                     const QString& gameDataPath,
+                                     const QString& outputDataPath,
+                                     const QString& winePrefix,
+                                     QString* error) {
+    const QString winGameData = winePathForHostPath(gameDataPath, winePrefix);
+    const QString winOutputData = winePathForHostPath(outputDataPath, winePrefix);
+    if (winGameData.isEmpty() || winOutputData.isEmpty()) {
+        if (error) *error = "Could not map Skyrim or Pandora Output to a Wine drive.";
+        return false;
+    }
+
+    QFile input(settingsPath);
+    if (!input.open(QIODevice::ReadOnly)) {
+        if (error) *error = "Could not read Pandora's Settings.json.";
+        return false;
+    }
+    QJsonParseError parseError;
+    QJsonDocument document = QJsonDocument::fromJson(input.readAll(), &parseError);
+    input.close();
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (error) *error = "Pandora's Settings.json is invalid.";
+        return false;
+    }
+
+    QJsonObject root = document.object();
+    QJsonObject games = root.value("games").toObject();
+    QJsonObject skyrim = games.value("SkyrimSE").toObject();
+    skyrim["gameDataPath"] = winGameData;
+    skyrim["outputPath"] = winOutputData;
+    games["SkyrimSE"] = skyrim;
+    root["games"] = games;
+
+    QSaveFile output(settingsPath);
+    if (!output.open(QIODevice::WriteOnly)
+        || output.write(QJsonDocument(root).toJson(QJsonDocument::Indented)) < 0
+        || !output.commit()) {
+        if (error) *error = "Could not update Pandora's Settings.json.";
+        return false;
+    }
+    return true;
 }
 
 // Strips a leading file-path prefix from LOOT exception strings, e.g.
@@ -286,6 +379,18 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     m_ipcServer = new solero::IPCServer(this);
     m_ipcServer->setTransactionLog(m_txLog);
+    m_ipcServer->setInstallBusyCheck([this] { return m_deploying || m_toolRunning; });
+    connect(m_ipcServer, &solero::IPCServer::installCompleted, this, [this](const QString& id) {
+        m_modListView->invalidateModCache(id);
+        m_rightPane->invalidateModPluginCache(id);
+        solero::DependencyChecker::invalidate(id);
+        if (auto* profile = m_profileMgr->activeProfile()) m_rightPane->refreshPlugins(profile);
+        m_contentDirty = true;
+        if (m_deployed) { m_deployDirty = true; updateDeployButton(); }
+        m_rightPane->downloadsTab()->refresh();
+        updatePluginNotice();
+        statusBar()->showMessage("Installed mod through MCP. Deploy to apply it.");
+    });
     m_ipcServer->start("solero-ipc");
     // An IPC request (MCP) can reorder plugins or toggle mods under the open
     // window. sort_plugins replaces the plugin list wholesale, so a view still
@@ -393,7 +498,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         m_lastConflicts.clear();                        // no live deployment -> no winners
         m_lastDeployWarning.clear();
         m_lastDeployHadFailures = false;
-        if (undeployOk) statusBar()->showMessage("Undeployed.");
+        if (undeployOk) statusBar()->showMessage(
+            "Solero deployment removed. Unmanaged files may still remain in the game folder.",
+            8000);
         updateDeployButton();
         updatePluginNotice();
         updateSortButton();
@@ -577,12 +684,11 @@ QString MainWindow::startNxmDownload(const QString& url) {
     }
     auto link = solero::NxmHandler::parse(url);
     if (!link.valid) {
-        // Distinguish a non-Skyrim game domain from a malformed link so the user
-        // understands why an nxm://oblivion/... link won't download here.
+        // Distinguish an unsupported game domain from a malformed link.
         if (!link.game.isEmpty() && !solero::NxmHandler::isSupportedGame(link.game))
             QMessageBox::warning(this, "Nexus Download",
                 QString("That link is for \"%1\", which Solero doesn't manage.\n"
-                        "Solero only handles Skyrim Special Edition mods.").arg(link.game));
+                        "Solero does not support this game's NXM links yet.").arg(link.game));
         else
             QMessageBox::warning(this, "Nexus Download",
                 "Couldn't understand that Nexus link:\n" + url);
@@ -640,6 +746,10 @@ void MainWindow::handleNxmUrl(const QString& url) {
     // External (OS protocol handler) path: the mod manager is the visible view,
     // so enqueue and surface the Downloads tab.
     raise(); activateWindow();
+    if (solero::CollectionReference::parse(url).isNxm) {
+        onOpenCollection(url);
+        return;
+    }
     QString fn = startNxmDownload(url);
     if (fn.isEmpty()) return;
     if (m_browseAction && m_browseAction->isChecked()) m_browseAction->setChecked(false);
@@ -648,6 +758,10 @@ void MainWindow::handleNxmUrl(const QString& url) {
 }
 
 void MainWindow::onBrowserNxmDownload(const QString& url) {
+    if (solero::CollectionReference::parse(url).isNxm) {
+        onOpenCollection(url);
+        return;
+    }
     // Triggered from the embedded Nexus browser. The download starts in the
     // background; we deliberately do not force-switch away from the browser.
     QString fn = startNxmDownload(url);
@@ -734,6 +848,8 @@ void MainWindow::setupMenuBar() {
     m_wabbajackAction->setEnabled(
         solero::AppConfig::instance().gameType() == solero::AppConfig::skyrimSeGame() ||
         solero::AppConfig::instance().gameType() == solero::AppConfig::oblivionRemasteredGame());
+    fileMenu->addAction(tr("Install Nexus Collection…"), this,
+                        &MainWindow::onBrowseCollections);
     fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("Export Profile") + ell, this, &MainWindow::onExportProfile);
     fileMenu->addAction(QStringLiteral("Import Profile") + ell, this, &MainWindow::onImportProfile);
@@ -786,6 +902,9 @@ void MainWindow::setupMenuBar() {
 
     QMenu* viewMenu = mb->addMenu("&View");
     viewMenu->setToolTipsVisible(true);
+    viewMenu->addAction(m_browseAction);
+    viewMenu->addAction(tr("Browse Nexus Collections"), this, &MainWindow::onBrowseCollections);
+    viewMenu->addSeparator();
     QMenu* zoomMenu = viewMenu->addMenu("&Zoom");
     // Disabled label reads the live factor; useful when it's between presets.
     m_zoomCurrentAction = zoomMenu->addAction("Current: 100%");
@@ -1148,9 +1267,30 @@ void MainWindow::setupCentralWidget() {
         m_modListView->setCategoryFilter(categoryFilter->currentData().toString());
     });
     connect(flagFilter, &QComboBox::currentIndexChanged, this, [this, flagFilter](int){
-        m_modListView->setFlagFilter(
-            static_cast<solero::ModListView::FlagFilter>(flagFilter->currentData().toInt()));
+        const auto flag = static_cast<solero::ModListView::FlagFilter>(flagFilter->currentData().toInt());
+        if (flag == solero::ModListView::FlagFilter::Custom)
+            m_modListView->setCustomFlagFilter(flagFilter->currentData(Qt::UserRole + 1).toString());
+        else m_modListView->setFlagFilter(flag);
     });
+    auto refreshCustomFlags = [this, flagFilter] {
+        const int oldKind = flagFilter->currentData().toInt();
+        const QString oldFlag = flagFilter->currentData(Qt::UserRole + 1).toString();
+        const QSignalBlocker blocker(flagFilter);
+        while (flagFilter->count() > 4) flagFilter->removeItem(4);
+        flagFilter->addItem("Any custom flag", int(solero::ModListView::FlagFilter::Custom));
+        for (const auto& flag : m_modListView->customFlags()) {
+            flagFilter->addItem("Flag: " + flag, int(solero::ModListView::FlagFilter::Custom));
+            flagFilter->setItemData(flagFilter->count() - 1, flag, Qt::UserRole + 1);
+        }
+        int selected = 0;
+        for (int i = 0; i < flagFilter->count(); ++i)
+            if (flagFilter->itemData(i).toInt() == oldKind &&
+                flagFilter->itemData(i, Qt::UserRole + 1).toString() == oldFlag) selected = i;
+        flagFilter->setCurrentIndex(selected);
+        if (selected == 0) m_modListView->setFlagFilter(solero::ModListView::FlagFilter::All);
+    };
+    connect(m_modListView, &solero::ModListView::customFlagsChanged, this, refreshCustomFlags);
+    connect(m_modListView, &solero::ModListView::modsChanged, this, refreshCustomFlags);
     // The category facet depends on the profile's separators, which change per
     // profile and on mod-list edits; keep the combo's items current.
     connect(m_modListView, &solero::ModListView::modsChanged,   this, &MainWindow::refreshCategoryFilter);
@@ -1187,6 +1327,54 @@ void MainWindow::setupCentralWidget() {
     m_splitter->setSizes({640, 640});
 
     m_downloads = new solero::DownloadManager(this);
+    connect(m_ipcServer, &solero::IPCServer::nexusRepairRequested, this,
+        [this](const QString& requestId, const QString& targetModId,
+               const QString& nexusModId, const QString& fileId, const QString& game) {
+            auto fail = [this, &requestId](const QString& message) {
+                m_ipcServer->updateRepairStatus(requestId, "failed", message);
+            };
+            auto* profile = m_profileMgr->activeProfile();
+            auto* target = profile ? profile->modList().findById(targetModId) : nullptr;
+            if (!profile || !target || target->type != solero::EntryType::Mod) {
+                fail("The target mod is no longer in the active profile.");
+                return;
+            }
+            if (!solero::NexusApi::keyAvailable()) {
+                fail("Add a Nexus API key in Settings > Nexus Account before using MCP downloads.");
+                return;
+            }
+
+            const QString url = solero::NexusApi::downloadUrl(nexusModId, fileId, game);
+            if (url.isEmpty()) {
+                fail("Nexus did not provide a download URL. This may require a Premium account, "
+                     "or the file may no longer be available.");
+                return;
+            }
+
+            QString fileName, version;
+            for (const auto& file : solero::NexusApi::files(nexusModId, game)) {
+                if (file.fileId == fileId) {
+                    fileName = QFileInfo(file.name).fileName();
+                    version = file.version;
+                    break;
+                }
+            }
+            if (fileName.isEmpty()) {
+                fail("Nexus returned a download link but the file name could not be resolved.");
+                return;
+            }
+            const QString displayName = solero::NexusApi::modInfo(nexusModId, game).name;
+            const QString queuedName = QString("repair-%1-%2-%3")
+                .arg(nexusModId, fileId, fileName);
+            m_nxmMeta[queuedName] = QJsonObject{
+                {"game", game}, {"modId", nexusModId}, {"fileId", fileId},
+                {"version", version}, {"name", displayName}};
+            m_pendingMcpRepairs[queuedName] = PendingMcpRepair{
+                requestId, targetModId, profile->name()};
+            m_ipcServer->updateRepairStatus(requestId, "queued");
+            m_downloads->enqueue(url, queuedName, solero::AppConfig::instance().downloadsDir());
+            m_rightPane->showDownloadsTab();
+        });
     // Every enqueued file shows up as a persistent "Queued" row right away, so
     // when several downloads are requested at once the waiting ones are visible
     // (the worker transfers one at a time; the first progress tick swaps the row
@@ -1201,6 +1389,69 @@ void MainWindow::setupCentralWidget() {
         });
     connect(m_downloads, &solero::DownloadManager::finished, this,
         [this](const QString& fn, const QString& path, bool ok, const QString& err){
+            if (m_pendingMcpRepairs.contains(fn)) {
+                const PendingMcpRepair repair = m_pendingMcpRepairs.take(fn);
+                m_rightPane->downloadsTab()->setDownloadProgress(fn, ok ? 1 : 0, ok ? 1 : 0);
+                m_rightPane->downloadsTab()->refresh();
+                if (!ok || path.isEmpty()) {
+                    m_nxmMeta.remove(fn);
+                    m_ipcServer->updateRepairStatus(repair.requestId, "failed",
+                        err.isEmpty() ? "The Nexus download failed." : err);
+                    statusBar()->showMessage("Mod repair download failed: " + fn);
+                    return;
+                }
+
+                const QJsonObject metadata = m_nxmMeta.take(fn);
+                const bool sameGame = metadata.value("game").toString().compare(
+                    solero::AppConfig::instance().gameType(), Qt::CaseInsensitive) == 0;
+                if (sameGame) {
+                    QFile sidecar(path + ".solero-nexus.json");
+                    const QByteArray sidecarData = QJsonDocument(metadata).toJson(QJsonDocument::Indented);
+                    if (!sidecar.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                        || sidecar.write(sidecarData) != sidecarData.size()) {
+                        m_ipcServer->updateRepairStatus(repair.requestId, "failed",
+                            "The archive downloaded, but Solero could not save its Nexus metadata. "
+                            "The archive remains in the downloads folder.");
+                        return;
+                    }
+                }
+
+                auto* profile = m_profileMgr->activeProfile();
+                if (!profile || profile->name() != repair.profileName) {
+                    m_ipcServer->updateRepairStatus(repair.requestId, "failed",
+                        "The active profile changed before installation. The archive was downloaded "
+                        "and remains in the downloads folder.");
+                    return;
+                }
+                auto* target = profile->modList().findById(repair.targetModId);
+                if (!target || target->type != solero::EntryType::Mod) {
+                    m_ipcServer->updateRepairStatus(repair.requestId, "failed",
+                        "The target mod disappeared before installation. The archive remains downloaded.");
+                    return;
+                }
+
+                m_ipcServer->updateRepairStatus(repair.requestId, "installing");
+                installFromArchive(path, repair.targetModId);
+                target = profile->modList().findById(repair.targetModId);
+                const QString targetPath = target
+                    ? solero::stagingPathFor(solero::AppConfig::instance().stagingDir(), *target)
+                    : QString();
+                bool hasFiles = false;
+                if (!targetPath.isEmpty()) {
+                    QDirIterator it(targetPath, QDir::Files,
+                        QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
+                    hasFiles = it.hasNext();
+                }
+                if (hasFiles) {
+                    m_ipcServer->updateRepairStatus(repair.requestId, "installed");
+                    statusBar()->showMessage("Repaired " + target->name + ".");
+                } else {
+                    m_ipcServer->updateRepairStatus(repair.requestId, "failed",
+                        "The archive was downloaded, but installation added no files. "
+                        "Check any FOMOD prompt or install error in Solero.");
+                }
+                return;
+            }
             // "Update Mod" downloads reinstall the EXISTING mod in place instead of
             // adding a new one. Handle (and consume) those before the normal path.
             if (m_pendingUpdates.contains(fn)) {
@@ -1313,7 +1564,7 @@ void MainWindow::setupCentralWidget() {
         });
 
     connect(m_rightPane->downloadsTab(), &solero::DownloadsTab::installRequested,
-            this, &MainWindow::installFromArchive);
+            this, [this](const QString& archive) { installFromArchive(archive); });
     connect(m_rightPane->downloadsTab(), &solero::DownloadsTab::cancelRequested,
             this, [this](const QString& fn){ m_downloads->cancel(fn); });
     connect(m_rightPane->downloadsTab(), &solero::DownloadsTab::retryRequested,
@@ -1339,6 +1590,8 @@ void MainWindow::setupCentralWidget() {
             this, &MainWindow::onUntrackMod);
     connect(m_modListView, &solero::ModListView::viewNexusPageRequested,
             this, &MainWindow::onViewNexusPage);
+    connect(m_modListView, &solero::ModListView::checkUpdateRequested,
+            this, [this](const QString& id){ runUpdateCheck(false, id); });
     connect(m_modListView, &solero::ModListView::updateRequested,
             this, &MainWindow::onUpdateMod);
     connect(m_modListView, &solero::ModListView::modsChanged,
@@ -1420,6 +1673,7 @@ void MainWindow::setupCentralWidget() {
     m_centralStack->addWidget(m_nexusWeb);
     connect(m_nexusWeb, &solero::NexusWebView::nxmRequested,
             this, &MainWindow::onBrowserNxmDownload);
+    connect(m_nexusWeb, &solero::NexusWebView::collectionRequested, this, &MainWindow::onOpenCollection);
 
     // The website's own Download button. QtWebEngine has already written the file
     // into the downloads folder; all that's left is the Nexus sidecar, without
@@ -1702,14 +1956,14 @@ void MainWindow::refreshProfileCombo() {
     m_profileCombo->addItems(m_profileMgr->profileNames());
 }
 
-bool MainWindow::ensureDeployed(const QString& reason) {
+bool MainWindow::ensureDeployed(const QString& reason, const std::function<bool()>& deploy) {
     // Already deployed and clean -> nothing to do.
     if (m_deployed && !m_deployDirty) return true;
 
     // Honor the persisted "always deploy before launching" preference: skip the
     // modal and deploy silently.
     if (solero::AppConfig::instance().autoDeployBeforeLaunch()) {
-        if (!deployCurrent()) {
+        if (!(deploy ? deploy() : deployCurrent())) {
             QMessageBox box(QMessageBox::Critical, "Deploy Failed",
                 "Deployment failed. Fix the reported issue, then click Deploy again.",
                 QMessageBox::Ok, this);
@@ -1736,7 +1990,7 @@ bool MainWindow::ensureDeployed(const QString& reason) {
         solero::AppConfig::instance().setAutoDeployBeforeLaunch(true);
         solero::AppConfig::instance().save();
     }
-    if (!deployCurrent()) {
+    if (!(deploy ? deploy() : deployCurrent())) {
         QMessageBox box(QMessageBox::Critical, "Deploy Failed",
             "Deployment failed. Fix the reported issue, then click Deploy again.",
             QMessageBox::Ok, this);
@@ -1934,16 +2188,36 @@ void MainWindow::applyUpdateScan(const UpdateScan& scan) {
             profile->save();
         }
     }
-    m_modListView->setUpdateInfo(scan.updates);
-    saveUpdateFlags(scan.updates); // persist so the flags show at next launch
-    solero::AppConfig::instance().setLastUpdateCheckEpoch(
-        QDateTime::currentSecsSinceEpoch());
+    auto updates = scan.updates;
+    if (!scan.targetId.isEmpty()) {
+        if (!scan.error.isEmpty()) {
+            statusBar()->showMessage("Update check failed: " + scan.error);
+            return;
+        }
+        // A single-mod scan replaces only this entry's flag. Preserve updates
+        // already known for other mods and do not throttle full-profile checks.
+        updates = loadUpdateFlags();
+        updates.remove(scan.targetId);
+        for (auto it = scan.updates.cbegin(); it != scan.updates.cend(); ++it)
+            updates.insert(it.key(), it.value());
+    }
+    m_modListView->setUpdateInfo(updates);
+    saveUpdateFlags(updates);
+    if (!scan.targetId.isEmpty()) {
+        const auto* profile = m_profileMgr->activeProfile();
+        const auto* entry = profile ? profile->modList().findById(scan.targetId) : nullptr;
+        const QString name = entry ? entry->name : "Selected mod";
+        if (scan.updates.contains(scan.targetId)) {
+            const auto versions = scan.updates.value(scan.targetId);
+            statusBar()->showMessage(QString("%1: update available (%2 → %3). Right-click to update.")
+                .arg(name, versions.first, versions.second));
+        } else statusBar()->showMessage(name + ": no update found.");
+        return;
+    }
+    solero::AppConfig::instance().setLastUpdateCheckEpoch(QDateTime::currentSecsSinceEpoch());
     solero::AppConfig::instance().save();
-    if (scan.updates.isEmpty())
-        statusBar()->showMessage("All mods up to date.");
-    else
-        statusBar()->showMessage(
-            QString("%1 update(s) available.").arg(scan.updates.size()));
+    if (scan.updates.isEmpty()) statusBar()->showMessage("All mods up to date.");
+    else statusBar()->showMessage(QString("%1 update(s) available.").arg(scan.updates.size()));
 }
 
 bool MainWindow::redeployForTool(const QString& title, const QString& message) {
@@ -1960,6 +2234,7 @@ bool MainWindow::redeployForTool(const QString& title, const QString& message) {
     engine.setOverwriteDir(solero::AppConfig::overwriteDir(profile->name()));
     auto result = engine.deploy(*profile, solero::AppConfig::instance().deployMode(),
                                 [&](int d, int t){ prog.setProgress(d, t); prog.pump(); });
+    m_lastDeployError = result.success ? QString() : result.errorMessage;
 
     prog.close();
 
@@ -2057,7 +2332,8 @@ void MainWindow::onDeployToggle() {
         deployActiveAsync({});
     } else {
         auto ret = QMessageBox::question(this, "UnDeploy",
-            "Remove all deployed mod links? Staged mods will not be affected.",
+            "Remove all files tracked by Solero's active deployment? Staged mods will not be affected.\n\n"
+            "Files installed manually or by another manager are not part of that deployment and may remain.",
             QMessageBox::Yes | QMessageBox::No);
         if (ret != QMessageBox::Yes) return;
         undeployActiveAsync({});
@@ -2081,7 +2357,9 @@ void MainWindow::updateDeployButton() {
     } else {
         m_deployBtn->setIcon(solero::redCrossIcon(px));
         m_deployBtn->setText("Not Deployed");
-        m_deployBtn->setToolTip("Click to deploy mods to game directory (Ctrl+D)");
+        m_deployBtn->setToolTip(
+            "No active Solero deployment. This does not mean the game folder is vanilla; "
+            "manually installed or untracked files may remain. Click to deploy mods (Ctrl+D).");
     }
 }
 
@@ -2584,7 +2862,7 @@ void MainWindow::onInstallMod() {
     installFromArchive(archive);
 }
 
-void MainWindow::installFromArchive(const QString& archive) {
+void MainWindow::installFromArchive(const QString& archive, const QString& replaceModId) {
     auto* profile = m_profileMgr->activeProfile();
     if (!profile) { statusBar()->showMessage("No active profile."); return; }
     if (!solero::AppConfig::instance().isConfigured()) {
@@ -2605,7 +2883,7 @@ void MainWindow::installFromArchive(const QString& archive) {
     // Duplicate detection (MO2-style Replace / Rename)
     // Read any Nexus sidecar up front (also reused for tagging the mod below) so we
     // can recognise a re-install of a mod that already exists in this profile.
-    QString sidecarModId, sidecarFileId, sidecarVersion, sidecarName, sidecarGame;
+    QString sidecarModId, sidecarFileId, sidecarVersion, sidecarName, sidecarGame, sidecarFileName;
     {
         QFile sf(archive + ".solero-nexus.json");
         if (sf.open(QIODevice::ReadOnly)) {
@@ -2615,7 +2893,31 @@ void MainWindow::installFromArchive(const QString& archive) {
             sidecarVersion = meta["version"].toString();
             sidecarName    = meta["name"].toString();
             sidecarGame    = meta["game"].toString();
+            sidecarFileName = meta["fileDisplayName"].toString();
         }
+    }
+    const auto archiveMeta = solero::nexusMetaFromFileName(QFileInfo(archive).fileName());
+    if (sidecarModId.isEmpty()) sidecarModId = archiveMeta.modId;
+    if (sidecarVersion.isEmpty()) sidecarVersion = archiveMeta.version;
+    bool supplementalFile = false;
+    const QString groupParent = solero::installGroupParent(profile->modList(), {}, sidecarModId);
+    if (!groupParent.isEmpty()) {
+        solero::NexusApi::FileList remote;
+        if (!sidecarFileId.isEmpty()) {
+            extractProg->setMessage("Identifying the downloaded mod file...");
+            remote = solero::NexusApi::fileList(sidecarModId,
+                sidecarGame.isEmpty() ? QString(solero::NexusApi::kDefaultGame) : sidecarGame);
+            for (const auto& file : remote.files)
+                if (file.fileId == sidecarFileId) {
+                    sidecarFileName = file.displayName.isEmpty()
+                        ? solero::nexusMetaFromFileName(file.name).name : file.displayName;
+                    if (sidecarVersion.isEmpty()) sidecarVersion = file.version;
+                    break;
+                }
+        }
+        if (const auto* parent = profile->modList().findById(groupParent))
+            supplementalFile = solero::isSupplementalInstall(
+                *parent, sidecarFileId, QFileInfo(archive).fileName(), remote);
     }
     // Prefer the real Nexus catalog name over the archive filename. Older sidecars
     // (and the nxm path) don't carry a name, so fetch it once here and cache it back
@@ -2651,12 +2953,24 @@ void MainWindow::installFromArchive(const QString& archive) {
     QString variantFolder;     // new unique staging folder name for the variant
     {
         auto& ml = profile->modList();
+        if (!replaceModId.isEmpty()) {
+            solero::ModEntry* target = ml.findById(replaceModId);
+            if (!target || target->type != solero::EntryType::Mod) {
+                extractProg->close();
+                QMessageBox::warning(this, "Install Failed",
+                    "The mod selected for repair is no longer in the active profile.");
+                return;
+            }
+            existingModId = target->id;
+            stagingOverride = solero::stagingPathFor(
+                solero::AppConfig::instance().stagingDir(), *target);
+        } else {
         // Classify the incoming Nexus identity (sidecar) against the mod list once.
         // SameFile -> silent in-place reinstall; SiblingFile -> silent grouped sibling;
         // VersionConflict -> Replace / Keep Both / Rename dialog; NoConflict -> the
         // name-collision fallback below.
         const auto conflict = solero::classifyInstallConflict(
-            ml, sidecarModId, sidecarFileId, sidecarVersion);
+            ml, sidecarModId, sidecarFileId, sidecarVersion, supplementalFile);
 
         if (conflict.kind == solero::InstallConflictKind::SameFile) {
             // (modId,fileId) is the reliable identity: literally the same file. A
@@ -2761,6 +3075,7 @@ void MainWindow::installFromArchive(const QString& archive) {
                 extractProg->show(); extractProg->pump();
             }
         }
+        }
     }
 
     const QString staging = solero::AppConfig::instance().stagingDir();
@@ -2771,7 +3086,10 @@ void MainWindow::installFromArchive(const QString& archive) {
         solero::FomodEngine engine;
         if (!engine.load(prep.fomodConfigPath)) {
             extractProg->close();
-            QMessageBox::warning(this, "FOMOD", "Could not parse the FOMOD config; installing all files.");
+            QMessageBox::warning(this, "FOMOD", "Could not parse the FOMOD config. Review the file layout before installing.");
+            if (!solero::InstallLayoutDialog::reviewIfNeeded(prep, this)) {
+                statusBar()->showMessage("Install cancelled."); return;
+            }
             solero::ProgressModal stageProg(this, "Install", "Installing files...");
             stageProg.show(); stageProg.pump();
             result = solero::ModInstaller::stageSimple(prep, staging, existingModId,
@@ -2835,6 +3153,9 @@ void MainWindow::installFromArchive(const QString& archive) {
         }
     } else {
         extractProg->close();
+        if (!solero::InstallLayoutDialog::reviewIfNeeded(prep, this)) {
+            statusBar()->showMessage("Install cancelled."); return;
+        }
         solero::ProgressModal stageProg(this, "Install", "Installing files...");
         stageProg.show(); stageProg.pump();
         result = solero::ModInstaller::stageSimple(prep, staging, existingModId,
@@ -2900,16 +3221,14 @@ void MainWindow::installFromArchive(const QString& archive) {
                 profile->modList().updateVariant(existingModId, existingVariantIdx, nv);
                 // Entry-level (non-variant) metadata still refreshes.
                 if (!sidecarModId.isEmpty()) existing->nexusModId = sidecarModId;
-                existing->name = sidecarName.isEmpty()
-                    ? cleanModName(existing->name, existing->nexusModId) : sidecarName;
+                // Retain the entry's descriptive/user-selected name on reinstall.
             } else {
                 existing->hasFomodChoices = !choiceLog.isEmpty();
                 existing->sourceArchive   = archive;
                 if (!sidecarModId.isEmpty())   existing->nexusModId  = sidecarModId;
                 if (!sidecarFileId.isEmpty())  existing->nexusFileId = sidecarFileId;
                 if (!sidecarVersion.isEmpty()) existing->version     = sidecarVersion;
-                existing->name = sidecarName.isEmpty()
-                    ? cleanModName(existing->name, existing->nexusModId) : sidecarName;
+                // Retain the entry's descriptive/user-selected name on reinstall.
             }
         }
         checkSave(profile->save());
@@ -2935,9 +3254,8 @@ void MainWindow::installFromArchive(const QString& archive) {
         // the shared catalog name. Name it from its archive instead so the grouped
         // files stay distinguishable, and de-dup against existing names.
         if (installAsSibling) {
-            const QString fromArchive = cleanModName(result.modName, mod.nexusModId);
-            mod.name = uniqueModName(
-                fromArchive.isEmpty() ? mod.name : fromArchive, profile);
+            mod.name = solero::suggestedInstallName(profile->modList(), mod.nexusModId,
+                sidecarName, sidecarFileName, archive, sidecarFileId);
         }
         // Rename-on-collision -> use the de-duplicated name chosen above.
         if (!overrideName.isEmpty()) mod.name = overrideName;
@@ -3118,6 +3436,9 @@ void MainWindow::onReinstallMod(const QString& modId) {
         solero::FomodEngine engine;
         if (!engine.load(prep.fomodConfigPath)) {
             extractProg->close();
+            if (!solero::InstallLayoutDialog::reviewIfNeeded(prep, this)) {
+                statusBar()->showMessage("Install cancelled."); return;
+            }
             solero::ProgressModal stageProg(this, "Reinstall", "Installing files...");
             stageProg.show(); stageProg.pump();
             result = solero::ModInstaller::stageSimple(prep, staging, modId,
@@ -3190,6 +3511,9 @@ void MainWindow::onReinstallMod(const QString& modId) {
         }
     } else {
         extractProg->close();
+        if (!solero::InstallLayoutDialog::reviewIfNeeded(prep, this)) {
+            statusBar()->showMessage("Install cancelled."); return;
+        }
         solero::ProgressModal stageProg(this, "Reinstall", "Installing files...");
         stageProg.show(); stageProg.pump();
         result = solero::ModInstaller::stageSimple(prep, staging, modId,
@@ -3559,12 +3883,12 @@ void MainWindow::onRetryDownload(const QString& fileName) {
 }
 
 void MainWindow::openSettingsDialog() {
+    const QString previousGame = solero::AppConfig::instance().gameType();
+    const QString previousGameDir = solero::AppConfig::instance().gameDir();
     solero::SettingsDialog dlg(this);
     // "Connect to Nexus": switch the central view to the embedded browser and
     // jump straight to the personal API-key page (login cookie persists there).
     connect(&dlg, &solero::SettingsDialog::connectNexusRequested, this, [this]{
-    const QString previousGame = solero::AppConfig::instance().gameType();
-    const QString previousGameDir = solero::AppConfig::instance().gameDir();
         if (m_browseAction) m_browseAction->setChecked(true);
         if (m_nexusWeb) m_nexusWeb->openUrl(solero::NexusWebView::apiKeyUrl());
     });
@@ -3619,11 +3943,11 @@ void MainWindow::openSettingsDialog() {
             updateSortButton();
         }
         statusBar()->showMessage("Settings updated.");
+    }
 }
 
 bool MainWindow::requireNexusKey(const QString& context) {
     if (solero::NexusApi::keyAvailable()) return true;
-    }
     QMessageBox box(QMessageBox::Information, "Nexus Account",
         QString("A Nexus account is required to %1.\n\n"
                 "Connect your Nexus account in Settings \xe2\x80\xba Nexus Account.")
@@ -3747,11 +4071,11 @@ void MainWindow::onUpdateMod(const QString& modId) {
 
     statusBar()->showMessage("Resolving latest version for " + mod->name + "\xe2\x80\xa6");
 
+    const QString game = solero::AppConfig::instance().gameType();
     m_updateResolveWatcher.setFuture(
         QtConcurrent::run([nexusModId, nexusFileId, game]() -> ResolvedUpdate {
         ResolvedUpdate out;
         const auto fl = solero::NexusApi::fileList(nexusModId, game);
-    const QString game = solero::AppConfig::instance().gameType();
         if (fl.files.isEmpty()) { out.error = "Could not list files for this mod."; return out; }
 
         const solero::NexusApi::NexusFile* picked = nullptr;
@@ -3815,12 +4139,12 @@ bool MainWindow::skseInstalledFor(solero::Profile* profile) const {
 }
 
 void MainWindow::ensureSkse() {
+    if (solero::AppConfig::instance().gameType() != solero::AppConfig::skyrimSeGame())
+        return;
     // Every profile should have SKSE; install it silently when missing rather than
     // prompting. If there's no Nexus key (or no network), defer quietly - the call
     // fires again on the next launch / profile switch, so it self-heals later.
     if (m_skseInstalling) return;                  // already downloading SKSE
-    if (solero::AppConfig::instance().gameType() != solero::AppConfig::skyrimSeGame())
-        return;
     auto* profile = m_profileMgr->activeProfile();
     if (!profile) return;
     if (skseInstalledFor(profile)) return;
@@ -4053,7 +4377,7 @@ void MainWindow::onCheckUpdates() {
     runUpdateCheck(/*silentIfNone=*/false);
 }
 
-void MainWindow::runUpdateCheck(bool silentIfNone) {
+void MainWindow::runUpdateCheck(bool silentIfNone, const QString& onlyModId) {
     // Never start a second check while one is in flight.
     if (m_updateWatcher.isRunning()) {
         if (!silentIfNone)
@@ -4078,6 +4402,7 @@ void MainWindow::runUpdateCheck(bool silentIfNone) {
     for (int i = 0; i < list.count(); ++i) {
         const auto& e = list.at(i);
         if (e.type != solero::EntryType::Mod || e.nexusModId.isEmpty()) continue;
+        if (!onlyModId.isEmpty() && e.id != onlyModId) continue;
         items.append({e.id, e.nexusModId, e.version, e.nexusFileId, e.sourceArchive});
     }
     if (items.isEmpty()) {
@@ -4111,17 +4436,18 @@ void MainWindow::runUpdateCheck(bool silentIfNone) {
     // check that outlives its profile is discarded on finish and its progress
     // callbacks go quiet - no cross-profile flag bleed, no touching stale state.
     const quint64 gen = ++m_updateGen;
+    const QString game = solero::AppConfig::instance().gameType();
 
     // QPointer so a queued progress callback arriving during teardown can never
     // touch a dead widget; if the panel is gone, so is this window.
     QPointer<solero::BottomPanel> panel(m_bottomPanel);
-    const QString game = solero::AppConfig::instance().gameType();
     const int total = modIds.size();
     if (panel) panel->setUpdateProgress(0, total);
 
-    auto future = QtConcurrent::run([this, items, modIds, doBackfill, gen, panel, total, game]() -> UpdateScan {
+    auto future = QtConcurrent::run([this, items, modIds, doBackfill, gen, panel, total, game, onlyModId]() -> UpdateScan {
         UpdateScan scan;
         scan.gen = gen;
+        scan.targetId = onlyModId;
 
         // Bounded fan-out: each NexusApi call blocks on a curl QProcess, so run up
         // to 6 at once on a LOCAL pool (never starve the shared global pool). With
@@ -4199,6 +4525,14 @@ void MainWindow::runUpdateCheck(bool silentIfNone) {
                 && isVersionNewer(installedVer, succ->version))
                 scan.updates.insert(it.id, qMakePair(normalizeVersion(installedVer),
                                                      normalizeVersion(succ->version)));
+        }
+        if (!onlyModId.isEmpty()) {
+            const auto& item = items.first();
+            const auto& files = filesByMod[item.modId];
+            if (!files.error.isEmpty()) scan.error = files.error;
+            else if (files.files.isEmpty()) scan.error = "Nexus returned no files; the update status could not be verified.";
+            else if (item.fileId.isEmpty() && !scan.backfill.contains(item.id))
+                scan.error = "The installed Nexus file could not be identified. Use Identify on Nexus first.";
         }
         return scan;
     });
@@ -4378,11 +4712,11 @@ void MainWindow::onNewProfile() {
 }
 
 void MainWindow::onToggleLocalInis(bool on) {
+    if (solero::AppConfig::instance().gameType() != solero::AppConfig::skyrimSeGame()) return;
     auto* prof = m_profileMgr->activeProfile();
     if (!prof || prof->localInis() == on) return;
     if (on) seedProfileInisFromLive(prof); // capture current settings as the baseline
     prof->setLocalInis(on);
-    if (solero::AppConfig::instance().gameType() != solero::AppConfig::skyrimSeGame()) return;
     prof->saveSettings();
     m_contentDirty = true; m_deployDirty = true; updateDeployButton();
     statusBar()->showMessage(on
@@ -4391,11 +4725,11 @@ void MainWindow::onToggleLocalInis(bool on) {
 }
 
 void MainWindow::onToggleLocalSaves(bool on) {
+    if (solero::AppConfig::instance().gameType() != solero::AppConfig::skyrimSeGame()) return;
     auto* prof = m_profileMgr->activeProfile();
     if (!prof || prof->localSaves() == on) return;
     prof->setLocalSaves(on);
     prof->saveSettings();
-    if (solero::AppConfig::instance().gameType() != solero::AppConfig::skyrimSeGame()) return;
     m_contentDirty = true; m_deployDirty = true; updateDeployButton();
     statusBar()->showMessage(on
         ? "Per-profile saves on. A Saves/<profile> folder is used from the next Deploy."
@@ -4404,11 +4738,11 @@ void MainWindow::onToggleLocalSaves(bool on) {
 
 void MainWindow::syncProfileFlagActions() {
     auto* prof = m_profileMgr->activeProfile();
+    const bool skyrim = solero::AppConfig::instance().gameType() == solero::AppConfig::skyrimSeGame();
     if (m_localInisAction) {
         QSignalBlocker b(m_localInisAction);
         m_localInisAction->setChecked(prof && prof->localInis());
         m_localInisAction->setEnabled(prof != nullptr && skyrim);
-    const bool skyrim = solero::AppConfig::instance().gameType() == solero::AppConfig::skyrimSeGame();
     }
     if (m_localSavesAction) {
         QSignalBlocker b(m_localSavesAction);
@@ -4593,6 +4927,25 @@ void MainWindow::selectImportedProfile(const QString& name, const QString& prior
     promptSwitchToNewProfile(name, priorActiveName);
 }
 
+void MainWindow::onBrowseCollections() {
+    if (!m_nexusWeb) return;
+    m_browseAction->setChecked(true);
+    m_nexusWeb->openCollections();
+}
+
+void MainWindow::onOpenCollection(const QString& link) {
+    if (!m_profileMgr || m_collectionImportOpen) return;
+    QScopedValueRollback active(m_collectionImportOpen, true);
+    const auto* prior = m_profileMgr->activeProfile();
+    const QString priorName = prior ? prior->name() : QString();
+    const QString name = solero::openCollection(m_profileMgr->root(), this, link);
+    if (name.isEmpty()) return;
+    refreshProfileCombo();
+    const QSignalBlocker blocked(m_profileCombo);
+    m_profileCombo->setCurrentText(priorName);
+    statusBar()->showMessage(QStringLiteral("Collection imported as '%1'. Select it to review and deploy.").arg(name));
+}
+
 void MainWindow::onInstallWabbajack() {
     // Capture the outgoing profile name before the dialog's import makes the new
     // one active (and frees the old object) - used as the "No" fallback.
@@ -4635,11 +4988,8 @@ void MainWindow::onRunTool(const solero::Executable& exe) {
         QMessageBox::warning(this, "Tool", "Configure the game first (Game Settings\xe2\x80\xa6).");
         return;
     }
-    // Tools operate on the live Data/ folder, so the modlist must be deployed & current.
-    if (!ensureDeployed("running this tool")) return;
-    // Most tools (xEdit, Nemesis, the patchers) read the load order from the prefix,
-    // so it has to be current for them too - not just for the game.
-    syncGeneratedArtifacts("running this tool");
+    // Resolve and exclude generated outputs before deploying pending changes.
+    // The single deployment gate below then builds the tool's actual input set.
 
     // Lock the UI (MO2-style) while the tool runs. m_toolRunning stays true for
     // the whole run - even if the user dismisses the overlay via "Unlock Solero" -
@@ -4685,36 +5035,81 @@ void MainWindow::onRunTool(const solero::Executable& exe) {
     // only" toggle reaches disk regardless - the previous version of this claimed
     // otherwise and left output mods disabled when a run bailed out.
     const solero::ToolPreset* runPreset = solero::ToolCatalog::byId(exe.id);
-    const solero::ModEntry* outMod = (tp && !resolvedOutputModId.isEmpty())
-        ? tp->modList().findById(resolvedOutputModId) : nullptr;
-    bool outputCleared = false;
-    ScopeExit restoreOutput([&]{
-        if (!outputCleared || !tp) return;
-        tp->modList().setEnabled(resolvedOutputModId, true);
-        tp->save();
-        redeployForTool("Restoring output mod",
-                        QStringLiteral("Re-deploying with the output mod") + QChar(0x2026));
-    });
-
-    if (solero::shouldClearOutputBeforeRun(runPreset && runPreset->clearsOutputBeforeRun,
-                                           outMod != nullptr,
-                                           outMod && outMod->enabled,
-                                           outputModHasStagedFiles(tp, resolvedOutputModId))) {
-        tp->modList().setEnabled(resolvedOutputModId, false);
-        tp->save();
-        if (!redeployForTool("Preparing " + exe.name,
-                             QStringLiteral("Removing the previous output") + QChar(0x2026))) {
-            tp->modList().setEnabled(resolvedOutputModId, true);
-            tp->save();
-            hideRunLock();
-            m_toolRunning = false;
-            QMessageBox::warning(this, exe.name,
-                "Could not deploy without the output mod, so the run was cancelled.");
-            return;
+    QStringList additionalOutputIds;
+    if (tp && runPreset) {
+        for (const QString& name : runPreset->additionalOutputsToDisable) {
+            additionalOutputIds.append(solero::findOutputModIds(tp->modList().entries(), name));
+            // Honour a generator's custom output assignment as well as imported
+            // output names. Resource mods are never selected by name matching.
+            for (const auto& tool : activeTools()) {
+                const auto* preset = solero::ToolCatalog::byId(tool.id);
+                if (preset && preset->name.compare(name, Qt::CaseInsensitive) == 0
+                    && !tool.outputModId.isEmpty())
+                    additionalOutputIds.append(tool.outputModId);
+            }
         }
-        outputCleared = true;
-        m_modListView->setProfile(tp);
     }
+    QStringList clearedOutputIds;
+    bool preparationDeploymentAttempted = false;
+    const auto outputNames = [&]{
+        QStringList names;
+        if (tp) for (const QString& id : clearedOutputIds)
+            if (const auto* mod = tp->modList().findById(id)) names.append(mod->name);
+        return names;
+    };
+    const auto restoreClearedOutputs = [&](bool toolFinished){
+        if (clearedOutputIds.isEmpty() || !tp) return true;
+        const QString message = solero::outputRestorationMessage(exe.name, outputNames(), toolFinished);
+        for (const QString& id : clearedOutputIds)
+            tp->modList().setEnabled(id, true);
+        tp->save();
+        clearedOutputIds.clear(); // restored; don't retry from the scope guard
+        // Cancelling the deployment prompt hasn't touched the game folder.
+        // Restore the toggles without turning cancellation into a deployment.
+        bool deployed = true;
+        if (preparationDeploymentAttempted) {
+            m_contentDirty = true;
+            deployed = redeployForTool("Restoring outputs after " + exe.name, message);
+        }
+        m_modListView->setProfile(tp);
+        m_rightPane->refreshPlugins(tp);
+        refreshDeployDirty();
+        updatePluginNotice();
+        if (!deployed)
+            QMessageBox::warning(this, "Output restoration incomplete",
+                "The output mods have been re-enabled, but deployment failed. "
+                "Deploy again before launching the game.");
+        return deployed;
+    };
+    ScopeExit restoreOutput([&]{ restoreClearedOutputs(false); });
+
+    if (tp) clearedOutputIds = solero::outputModsToClearBeforeRun(
+        exe.clearsOutputBeforeRun.value_or(runPreset && runPreset->clearsOutputBeforeRun),
+        tp->modList().entries(), resolvedOutputModId,
+        outputModHasStagedFiles(tp, resolvedOutputModId), additionalOutputIds);
+    const bool prepared = solero::prepareToolInputs(clearedOutputIds,
+        [&](const QString& id){ tp->modList().setEnabled(id, false); },
+        [&]{
+            if (!clearedOutputIds.isEmpty()) {
+                tp->save();
+                refreshDeployDirty();
+            }
+            return ensureDeployed("running " + exe.name, [&]{
+                preparationDeploymentAttempted = true;
+                const QString message = clearedOutputIds.isEmpty()
+                    ? "Applying pending modlist changes before launching " + exe.name + "."
+                    : solero::outputPreparationMessage(exe.name, outputNames());
+                return redeployForTool("Preparing " + exe.name, message);
+            });
+        });
+    if (!prepared) {
+        hideRunLock();
+        m_toolRunning = false;
+        return;
+    }
+    if (tp) m_modListView->setProfile(tp);
+    // Sync the prefix only after the tool's filtered input set is deployed.
+    syncGeneratedArtifacts("running " + exe.name);
 
     // Radium expects an MO2 layout. Solero hardlink-deploys into Data/, so feed
     // it a generated fake-mo2 + a settings.json pointing at the live Data/ and the
@@ -4748,32 +5143,18 @@ void MainWindow::onRunTool(const solero::Executable& exe) {
         }
     }
 
-    // PGPatcher expects an MO2 instance, so regenerate the fake-mo2 dir for a
-    // current load order and merge-write its settings.json (merge, to keep the
-    // user's toggles). --ignore-mo2vfscheck below stops it aborting on "VFS not
-    // detected" outside a real usvfs.
+    // PGPatcher expects an MO2 instance for its conflict view. Rebuild a small
+    // MO2-compatible instance from Solero's active profile, then merge-write its
+    // settings while preserving the user's patching options.
     if (exe.id == "pgpatcher") {
         auto* p = m_profileMgr->activeProfile();
         const QString installDir = QFileInfo(exe.binaryPath).path();
-        QString fakeMo2 = installDir + "/fake-mo2"; // fallback if unconfigured
-        QFile sf(installDir + "/cfg/settings.json");
-        if (sf.open(QIODevice::ReadOnly)) {
-            const QJsonObject root = QJsonDocument::fromJson(sf.readAll()).object();
-            QString mm = root.value("params").toObject()
-                             .value("modmanager").toObject()
-                             .value("mo2instancedir").toString();
-            if (!mm.isEmpty()) {
-                mm.replace('\\', '/');                 // Windows -> native separators
-                mm.remove(QRegularExpression("^[A-Za-z]:")); // strip drive (Z: -> /)
-                fakeMo2 = mm;
-            }
-        }
+        const QString fakeMo2 = installDir + "/fake-mo2";
         QString err;
-        // None mode reads the deployed Data, so the instance's mods/ is unused -
-        // populateMods=false skips symlinking the whole profile each launch.
         if (!p || !solero::RadiumPrep::writeFakeMo2(
                 *p, solero::AppConfig::instance().gameDir(), fakeMo2, &err,
-                /*populateMods=*/false)) {
+                /*populateMods=*/true,
+                solero::AppConfig::overwriteDir(p->name()))) {
             hideRunLock(); m_toolRunning = false;
             QMessageBox::warning(this, "PGPatcher",
                 err.isEmpty() ? "Could not prepare PGPatcher's working files. Make sure the tool's install folder is writable." : err);
@@ -4794,8 +5175,147 @@ void MainWindow::onRunTool(const solero::Executable& exe) {
                   p->stagingFolderFor(resolvedOutputModId) + "/Data";
         const QJsonObject merged = solero::PgpatcherConfig::buildSettings(
             existing, solero::AppConfig::instance().gameDir(), fakeMo2, outputDir);
-        if (QFile wf(cfgDir + "/settings.json"); wf.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            wf.write(QJsonDocument(merged).toJson(QJsonDocument::Indented));
+        QFile wf(cfgDir + "/settings.json");
+        if (!wf.open(QIODevice::WriteOnly | QIODevice::Truncate)
+            || wf.write(QJsonDocument(merged).toJson(QJsonDocument::Indented)) < 0) {
+            hideRunLock(); m_toolRunning = false;
+            QMessageBox::warning(this, "PGPatcher",
+                "Could not write PGPatcher's settings. Make sure its install folder is writable.");
+            return;
+        }
+    }
+
+    // AutoBlend reads MO2's profile modlist to resolve loose-file and archive
+    // conflicts. Its native reader needs only the instance layout, not MO2's
+    // usvfs process: expose Solero's staged Data folders as mods and point
+    // AutoBlend's own settings at that generated profile and its output mod.
+    if (exe.id == "autoblend" || exe.id == "landscapefixer") {
+        const bool landscape = exe.id == "landscapefixer";
+        const QString title = landscape ? "Landscape Fixer" : "AutoBlend";
+        auto* p = m_profileMgr->activeProfile();
+        const QString installDir = QFileInfo(exe.binaryPath).path();
+        const QString fakeMo2 = installDir + "/fake-mo2";
+        const QString outputDataDir = outFolder.isEmpty() ? QString()
+            : solero::AppConfig::instance().stagingDir() + "/" + outFolder + "/Data";
+        QString err;
+        if (!p || outputDataDir.isEmpty()
+            || !solero::RadiumPrep::writeFakeMo2(
+                *p, solero::AppConfig::instance().gameDir(), fakeMo2, &err,
+                /*populateMods=*/true,
+                solero::AppConfig::overwriteDir(p->name()))) {
+            hideRunLock(); m_toolRunning = false;
+            QMessageBox::warning(this, title,
+                err.isEmpty() ? "Could not prepare " + title + "'s Solero profile or output folder." : err);
+            return;
+        }
+
+        // Landscape Fixer stores settings in the prefix's Roaming AppData.
+        // AutoBlend uses its own directory beside the executable.
+        const QString configDir = landscape
+            ? QDir::cleanPath(solero::AppConfig::instance().localAppDataDir() + "/../../Roaming/LandscapeFixer")
+            : installDir + "/AutoBlend";
+        if (!QDir().mkpath(configDir) || !QDir().mkpath(outputDataDir)) {
+            hideRunLock(); m_toolRunning = false;
+            QMessageBox::warning(this, title,
+                "Could not create " + title + "'s configuration or output folder.");
+            return;
+        }
+        const QString settingsPath = configDir + "/settings.json";
+        QJsonObject settings;
+        if (QFile rf(settingsPath); rf.open(QIODevice::ReadOnly))
+            settings = QJsonDocument::fromJson(rf.readAll()).object();
+        settings["GameLocation"] = solero::PgpatcherConfig::winePath(
+            solero::AppConfig::instance().gameDir());
+        settings["GameType"] = 0; // Skyrim Special Edition
+        settings["OutputLocation"] = solero::PgpatcherConfig::winePath(outputDataDir);
+        settings["ModManager"] = 1; // AutoBlend's ModOrganizer2 enum value
+        settings["Mo2InstancePath"] = solero::PgpatcherConfig::winePath(fakeMo2);
+        settings["Mo2ProfileName"] = "solero";
+        QFile wf(settingsPath);
+        if (!wf.open(QIODevice::WriteOnly | QIODevice::Truncate)
+            || wf.write(QJsonDocument(settings).toJson(QJsonDocument::Indented)) < 0) {
+            hideRunLock(); m_toolRunning = false;
+            QMessageBox::warning(this, title,
+                "Could not write " + title + "'s settings. Make sure its install folder is writable.");
+            return;
+        }
+    }
+
+    // AnvilLOD's GUI uses persisted settings, not the CLI's --data/--output
+    // switches. Refresh only source/output paths; keep the user's LOD options.
+    if (exe.id == "anvillod") {
+        const QString localData = solero::AppConfig::instance().localAppDataDir();
+        // localAppDataDir includes the game's "Skyrim Special Edition" leaf.
+        const QString settingsDir = QDir::cleanPath(localData + "/../../Roaming/AnvilLOD");
+        const QString settingsPath = settingsDir + "/settings.json";
+        const QString outputData = outFolder.isEmpty() ? QString()
+            : solero::AppConfig::instance().stagingDir() + "/" + outFolder + "/Data";
+        QJsonObject settings;
+        QString error;
+        if (QFile input(settingsPath); input.exists()) {
+            if (!input.open(QIODevice::ReadOnly)) error = "Could not read AnvilLOD's settings.";
+            else {
+                QJsonParseError parse;
+                const auto doc = QJsonDocument::fromJson(input.readAll(), &parse);
+                if (parse.error != QJsonParseError::NoError || !doc.isObject())
+                    error = "AnvilLOD's settings are invalid. Repair settings.json before running it.";
+                else settings = doc.object();
+            }
+        }
+        // Keep generated instances outside the downloaded tool payload: an
+        // update replaces that directory, but must not erase the profile bridge.
+        const QString instance = solero::AppConfig::dataRoot() + "/tool-instances/anvillod";
+        auto* profile = m_profileMgr->activeProfile();
+        if (error.isEmpty() && (!profile || !solero::RadiumPrep::writeFakeMo2(
+                *profile, solero::AppConfig::instance().gameDir(), instance, &error,
+                /*populateMods=*/true, solero::AppConfig::overwriteDir(profile->name()),
+                {"Occlusion.esp", "AnvilLOD.esp", "AnvilLOD Effects.esp",
+                 "AnvilLOD Effects 2.esp", "AnvilLOD Effects 3.esp"}))) {
+            if (error.isEmpty()) error = "Could not prepare AnvilLOD's Solero profile.";
+        }
+        auto windowsPath = [&](const QString& path){ return winePathForHostPath(path, exe.winePrefix); };
+        const solero::AnvilLodConfig::Paths paths{
+            windowsPath(instance), windowsPath(solero::AppConfig::instance().gameDir()),
+            windowsPath(instance + "/mods"), windowsPath(instance + "/profiles"),
+            windowsPath(instance + "/overwrite"), windowsPath(solero::AppConfig::instance().dataDir()),
+            windowsPath(instance + "/profiles/solero/plugins.txt"),
+            outputData.isEmpty() ? QString() : windowsPath(outputData)
+        };
+        if (localData.isEmpty() || paths.output.isEmpty() || paths.data.isEmpty() || paths.instance.isEmpty())
+            error = "Could not map AnvilLOD's game, profile or output folder to the Proton prefix.";
+        if (error.isEmpty()) {
+            settings = solero::AnvilLodConfig::withPaths(settings, paths);
+            QSaveFile output(settingsPath);
+            if (!QDir().mkpath(settingsDir) || !QDir().mkpath(outputData)
+                || !output.open(QIODevice::WriteOnly)
+                || output.write(QJsonDocument(settings).toJson(QJsonDocument::Indented)) < 0
+                || !output.commit()) error = "Could not save AnvilLOD's configuration.";
+        }
+        if (!error.isEmpty()) {
+            hideRunLock(); m_toolRunning = false;
+            QMessageBox::warning(this, "AnvilLOD", error);
+            return;
+        }
+    }
+
+    // Pandora's defaults write generated HKX files into Skyrim's live Data
+    // tree. Direct them into this profile's output mod so deployed files remain
+    // untouched and the generated behavior set is immediately managed.
+    if (exe.id == "pandora") {
+        const QString outputDataDir = outFolder.isEmpty() ? QString()
+            : solero::AppConfig::instance().stagingDir() + "/" + outFolder + "/Data";
+        QString error;
+        if (outputDataDir.isEmpty()
+            || !preparePandoraOutputPath(
+                QFileInfo(exe.binaryPath).absolutePath() + "/Settings.json",
+                solero::AppConfig::instance().dataDir(), outputDataDir,
+                exe.winePrefix, &error)) {
+            hideRunLock();
+            m_toolRunning = false;
+            QMessageBox::warning(this, "Pandora Behaviour Engine",
+                error.isEmpty() ? "No Pandora output mod is configured." : error);
+            return;
+        }
     }
 
     // Nemesis walks up from its own exe to find Data and aborts with ERROR(1008)
@@ -4828,6 +5348,107 @@ void MainWindow::onRunTool(const solero::Executable& exe) {
 
     auto* owP = m_profileMgr->activeProfile();
     solero::Executable runExe = exe;
+    if (runPreset && runPreset->producesOutput) {
+        // Honor the preset even when the saved tool predates direct-output support.
+        runExe.outputModId = resolvedOutputModId;
+        runExe.writesOutputDirectly = runPreset->writesOutputDirectly;
+        runExe.isCapturingOutput = !runPreset->writesOutputDirectly;
+    }
+    if (runExe.id == "easynpc-next") {
+        const QString gameData = solero::AppConfig::instance().dataDir();
+        const QString dataPath = winePathForHostPath(gameData, runExe.winePrefix);
+        if (!QDir(gameData).exists() || dataPath.isEmpty()) {
+            hideRunLock(); m_toolRunning = false;
+            QMessageBox::warning(this, runExe.name,
+                "Could not map the configured game's Data folder to a Wine drive. Check the game path in Settings.");
+            return;
+        }
+        // EasyNPC otherwise falls back to Wine's potentially stale game registry.
+        // Its --game-path option takes Data, not the installation's root folder.
+        const QRegularExpression gamePathArg(
+            QStringLiteral(R"re((?:^|\s)(?:--game-path|-p)(?:\s+|=)(?:"[^"]*"|\S+))re"),
+            QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpression gameArg(
+            QStringLiteral(R"re((?:^|\s)(?:--game|-g)(?:\s+|=)(?:"[^"]*"|\S+))re"),
+            QRegularExpression::CaseInsensitiveOption);
+        runExe.arguments.remove(gamePathArg);
+        runExe.arguments.remove(gameArg);
+        runExe.arguments = runExe.arguments.trimmed()
+                         + " --game SkyrimSE --game-path \"" + dataPath + "\"";
+    }
+    // LOD generators must never default to writing into the live game tree.
+    // Resolve the target each run so profile switches and relocated staging work.
+    const bool texgen = QFileInfo(runExe.binaryPath).fileName().compare(
+                            "TexGenx64.exe", Qt::CaseInsensitive) == 0;
+    // xEdit-based tools otherwise discover Data through Wine's game registry,
+    // whose drive letters may belong to a different installation or mapping.
+    // Resolve this at launch so freshly added tools and profile relocations
+    // always use Solero's configured game, without editing the shared registry.
+    if (runExe.id == "xlodgen" || runExe.id == "texgen" || texgen
+        || runExe.id == "dyndolod" || runExe.id == "xedit") {
+        const QString gameData = solero::AppConfig::instance().dataDir();
+        const QString dataPath = winePathForHostPath(gameData, runExe.winePrefix);
+        if (!QDir(gameData).exists() || dataPath.isEmpty()) {
+            hideRunLock(); m_toolRunning = false;
+            QMessageBox::warning(this, runExe.name,
+                "Could not map the configured game's Data folder to a Wine drive. Check the game path in Settings.");
+            return;
+        }
+        const QRegularExpression dataArg(QStringLiteral(R"re((?:^|\s)-d:(?:"[^"]*"|\S+))re"),
+                                         QRegularExpression::CaseInsensitiveOption);
+        runExe.arguments.remove(dataArg);
+        runExe.arguments = runExe.arguments.trimmed() + " -D:\"" + dataPath + "\"";
+    }
+    if (runExe.id == "xlodgen" || runExe.id == "texgen" || texgen
+        || runExe.id == "dyndolod" || runExe.id == "acmos") {
+        if (outFolder.isEmpty()) {
+            hideRunLock(); m_toolRunning = false;
+            QMessageBox::warning(this, runExe.name, "No output mod is configured.");
+            return;
+        }
+        const QString outputData = solero::AppConfig::instance().stagingDir()
+                                 + "/" + outFolder + "/Data";
+        if (!QDir().mkpath(outputData)) {
+            hideRunLock(); m_toolRunning = false;
+            QMessageBox::warning(this, runExe.name, "Could not create the output folder.");
+            return;
+        }
+        const QRegularExpression outputArg(QStringLiteral(R"re((?:^|\s)-o:(?:"[^"]*"|\S+))re"),
+                                           QRegularExpression::CaseInsensitiveOption);
+        runExe.arguments.remove(outputArg);
+        runExe.arguments = runExe.arguments.trimmed() + " -o:\""
+                         + winePathForHostPath(outputData, runExe.winePrefix) + "\"";
+        if (runExe.id == "acmos" && tp) {
+            // Respect an explicitly configured input, otherwise seed the GUI with
+            // this profile's xLODGen output. The user can still browse elsewhere.
+            const QRegularExpression inputArg(QStringLiteral(R"re((?:^|\s)-l:)re"),
+                                               QRegularExpression::CaseInsensitiveOption);
+            if (!runExe.arguments.contains(inputArg)) {
+                const QString lodId = solero::findOutputModId(tp->modList().entries(), "xLODGen");
+                if (!lodId.isEmpty()) {
+                    const QString lodData = solero::AppConfig::instance().stagingDir()
+                                          + "/" + tp->stagingFolderFor(lodId) + "/Data";
+                    runExe.arguments += " -l:\"" + winePathForHostPath(lodData, runExe.winePrefix) + "\"";
+                }
+            }
+        }
+        runExe.writesOutputDirectly = true;
+        runExe.isCapturingOutput = false;
+    }
+    if (runExe.id == "dyndolod") {
+        // DynDOLOD Alpha-215 reports the -o target on startup but still writes
+        // generated LOD and plugin files into its install-local
+        // DynDOLOD_Output folder on Save & Exit. Capture files created or
+        // refreshed there into the configured Solero output mod after it exits.
+        // If a later tool build honors -o throughout, this is harmless: the
+        // tool-local folder will simply have nothing new to collect.
+        const QString toolOutput =
+            QDir(QFileInfo(runExe.binaryPath).absolutePath()).filePath("DynDOLOD_Output");
+        if (!runExe.captureRoots.contains(toolOutput))
+            runExe.captureRoots << toolOutput;
+        runExe.writesOutputDirectly = false;
+        runExe.isCapturingOutput = true;
+    }
     if (runExe.id == "pgpatcher" && !runExe.arguments.contains("--ignore-mo2vfscheck"))
         runExe.arguments = (runExe.arguments.trimmed() + " --ignore-mo2vfscheck").trimmed();
     if (!nemesisRunBinary.isEmpty()) runExe.binaryPath = nemesisRunBinary;
@@ -4849,14 +5470,16 @@ void MainWindow::onRunTool(const solero::Executable& exe) {
                             solero::AppConfig::instance().dataDir());
 
     if (res.launched) {
-        // Enable the output mod and persist that, but don't redeploy: leaving it
-        // pending lets the user make their next change and deploy once.
+        // Re-enable the tool's generated output, then restore and redeploy any
+        // outputs temporarily excluded from its inputs.
         if (tp && !resolvedOutputModId.isEmpty()) {
             tp->modList().setEnabled(resolvedOutputModId, true);
+        }
+        if (tp) {
             tp->save();
         }
-        outputCleared = false;   // handled here; the guard must not redeploy too
         m_contentDirty = true;
+        if (!clearedOutputIds.isEmpty()) restoreClearedOutputs(true);
         refreshDeployDirty();
     }
 
@@ -5084,7 +5707,7 @@ void MainWindow::onAddTool2() {
     solero::ToolSetupWizard dlg(this, m_toolStore, installedKeys);
     dlg.setModChoices(modChoices());
     connect(&dlg, &solero::ToolSetupWizard::installModRequested,
-            this, &MainWindow::installFromArchive);
+            this, [this](const QString& archive) { installFromArchive(archive); });
     dlg.exec();
     // Only the tools set up in this wizard session, not the whole global store -
     // that would re-inject unrelated tools from earlier sessions.
@@ -5335,12 +5958,12 @@ void MainWindow::rebuildToolsMenu() {
     // BethINI (INI editor) folded into Tools per the declutter spec.
     m_bethiniAction = m_toolsMenu->addAction(QIcon::fromTheme("preferences-system"),
                            QStringLiteral("BethINI") + QChar(0x2026), this, &MainWindow::onOpenBethini);
+    m_bethiniAction->setEnabled(
+        solero::AppConfig::instance().gameType() == solero::AppConfig::skyrimSeGame());
     m_toolsMenu->addSeparator();
     // Add and Manage are one entry: the manager dialog hosts add / edit / remove.
     m_toolsMenu->addAction(QIcon::fromTheme("configure", QIcon::fromTheme("applications-utilities")),
                            QStringLiteral("Add or Manage Tools") + QChar(0x2026), this, &MainWindow::onManageTools);
-    m_bethiniAction->setEnabled(
-        solero::AppConfig::instance().gameType() == solero::AppConfig::skyrimSeGame());
 
     // escape hatch: force a full teardown+relink (bypass the incremental
     // diff) if a deploy ever looks wrong.
@@ -5373,9 +5996,41 @@ QList<QPair<QString,QString>> MainWindow::modChoices() const {
 
 void MainWindow::onManageTools() {
     solero::ToolsManagerDialog dlg(&activeTools(), this);
+    connect(&dlg, &solero::ToolsManagerDialog::outputHandlingChanged, this,
+            [this](const QString& id, bool disableOutput){
+        for (auto& tool : activeTools()) {
+            if (tool.id != id) continue;
+            tool.clearsOutputBeforeRun = disableOutput;
+            saveActiveTools();
+            rebuildToolsMenu();
+            break;
+        }
+    });
     connect(&dlg, &solero::ToolsManagerDialog::addToolRequested, this, [this, &dlg]{ onAddTool2(); dlg.refresh(); });
     connect(&dlg, &solero::ToolsManagerDialog::editToolRequested, this, [this, &dlg](const QString& id){ onEditTool(id); dlg.refresh(); });
     connect(&dlg, &solero::ToolsManagerDialog::removeToolRequested, this, [this, &dlg](const QString& id){ onRemoveTool(id); dlg.refresh(); });
+    connect(&dlg, &solero::ToolsManagerDialog::checkToolUpdatesRequested, this, [this, &dlg]{
+        if (m_toolRunning || m_deploying) {
+            QMessageBox::information(&dlg, "Tool Updates", "Wait for the running tool or deployment to finish.");
+            return;
+        }
+        QScopedValueRollback<bool> updating(m_toolRunning, true);
+        solero::ToolUpdatesDialog updates(activeTools(), solero::AppConfig::instance().toolsDir(),
+                                          solero::AppConfig::instance().downloadsDir(), &dlg);
+        connect(&updates, &solero::ToolUpdatesDialog::toolUpdated, this,
+                [this, &dlg](const QString& id, const solero::ToolDownloadResult& result){
+            for (auto& tool : activeTools()) {
+                if (tool.id != id) continue;
+                tool.binaryPath = result.exePath;
+                if (!result.iconPath.isEmpty()) tool.iconPath = result.iconPath;
+                break;
+            }
+            saveActiveTools();
+            rebuildToolsMenu();
+            dlg.refresh();
+        });
+        updates.exec();
+    });
     dlg.exec();
 }
 
@@ -5519,11 +6174,11 @@ void MainWindow::onPlay() {
     // invalidates, taking our hardlinks with it. ensureDeployed() skips a clean
     // modlist, so without this the staged Info.ini never comes back and CS wipes
     // and recompiles every launch. Re-links only what's missing.
+    if (solero::AppConfig::instance().gameType() == solero::AppConfig::skyrimSeGame())
     if (auto* prof = m_profileMgr->activeProfile()) {
         const QString cacheStaging = cacheStagingPath(prof);
         if (!cacheStaging.isEmpty()) {
             const bool hardlink =
-    if (solero::AppConfig::instance().gameType() == solero::AppConfig::skyrimSeGame())
                 solero::AppConfig::instance().deployMode() == solero::DeployMode::HardLink;
             int failedRelink = 0;
             const int relinked = solero::assertShaderCacheDeployed(
@@ -5572,6 +6227,7 @@ void MainWindow::onPlay() {
     // running so steam_api can authenticate. Without the client, the game exits
     // instantly (diagnosed: "steam-runtime-steam-remote: Steam is not running").
     {
+        const QString expectedAppId = solero::AppConfig::gameAppId(cfg.gameType());
         QFile appid(gameDir + "/steam_appid.txt");
         if (appid.open(QIODevice::ReadOnly)) {
             const bool matches = appid.readAll().trimmed() == expectedAppId.toLatin1();
@@ -5582,7 +6238,6 @@ void MainWindow::onPlay() {
         } else if (appid.open(QIODevice::WriteOnly)) {
             appid.write(expectedAppId.toLatin1()); appid.close();
         }
-        const QString expectedAppId = solero::AppConfig::gameAppId(cfg.gameType());
     }
     auto steamRunning = [] {
         // pgrep + steam are HOST binaries; inside Flatpak run them via flatpak-spawn.
@@ -5656,6 +6311,21 @@ void MainWindow::onPlay() {
     }
     hideRunLock();
     m_toolRunning = false;
+
+    // Skyrim writes gameplay and interface preferences (including difficulty)
+    // to the shared My Games INI while it runs. A profile-owned INI is deployed
+    // before each launch, so without syncing the game's result back, the next
+    // deploy replays the old values forever. Capture only SkyrimPrefs.ini here:
+    // Skyrim.ini receives Solero's per-profile save redirect at deploy time and
+    // should not be copied back into the source profile.
+    if (res.launched && solero::AppConfig::instance().gameType() == solero::AppConfig::skyrimSeGame()) {
+        if (auto* profile = m_profileMgr->activeProfile(); profile && profile->localInis()) {
+            const QString livePrefs = solero::AppConfig::instance().documentsDir() + "/SkyrimPrefs.ini";
+            if (QFile::exists(livePrefs) && QFileInfo(livePrefs).size() > 0 &&
+                !solero::copyOverwrite(livePrefs, profile->skyrimPrefsPath()))
+                qCWarning(lcApp) << "Could not save SkyrimPrefs.ini back to profile" << profile->name();
+        }
+    }
 
     // Always log the launch output for diagnosis.
     {

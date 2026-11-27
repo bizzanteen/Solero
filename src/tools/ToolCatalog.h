@@ -3,7 +3,7 @@
 #include <QStringList>
 #include <QList>
 namespace solero {
-enum class ToolSource { Nexus, Github };
+enum class ToolSource { Nexus, Github, Manual };
 struct ToolPreset {
     QString id, name, author, creditUrl;
     QString description, docsUrl, authorUrl;
@@ -36,6 +36,8 @@ struct ToolPreset {
     // before the run so its old files are out of Data (and out of the generated
     // fake-MO2 mod list), then put it back afterwards.
     bool clearsOutputBeforeRun = false;
+    // Other generators whose output must also be absent from this tool's input.
+    QStringList additionalOutputsToDisable;
     struct PresetAction { QString label, exeRelPath, args, outputModName; };
     QList<PresetAction> extraActions;
 };

@@ -2,8 +2,11 @@
 #include <QObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QHash>
+#include <QJsonObject>
+#include <functional>
 
-namespace solero { class Profile; class AITransactionLog; }
+namespace solero { class Profile; class AITransactionLog; class InstallSessionManager; }
 
 namespace solero {
 
@@ -13,14 +16,21 @@ public:
     explicit IPCServer(QObject* parent = nullptr);
     bool start(const QString& socketName = "solero-ipc");
 
-    void setActiveProfile(Profile* profile) { m_profile = profile; }
+    void setActiveProfile(Profile* profile);
+    void setInstallBusyCheck(std::function<bool()> check);
     void setTransactionLog(AITransactionLog* log) { m_txLog = log; }
+    void updateRepairStatus(const QString& requestId, const QString& status,
+                            const QString& error = QString());
 
 signals:
     // A request changed the active profile in memory and on disk. sort_plugins
     // replaces the whole plugin list, so any view still showing the old one has
     // to be rebuilt or it will write a stale order back on the next save.
     void profileMutated();
+    void installCompleted(const QString& modId);
+    void nexusRepairRequested(const QString& requestId, const QString& targetModId,
+                              const QString& nexusModId, const QString& fileId,
+                              const QString& game);
 
 private slots:
     void onNewConnection();
@@ -30,6 +40,8 @@ private:
     QLocalServer* m_server = nullptr;
     Profile* m_profile = nullptr;
     AITransactionLog* m_txLog = nullptr;
+    QHash<QString, QJsonObject> m_repairStatuses;
+    InstallSessionManager* m_installSessions;
 
     QByteArray handleRequest(const QByteArray& requestJson);
     QByteArray handleListMods(const QJsonObject& req);
@@ -45,6 +57,8 @@ private:
     QByteArray handleSetLootRule(const QJsonObject& req);
     QByteArray handleDeleteLootRule(const QJsonObject& req);
     QByteArray handleSortPlugins(const QJsonObject& req);
+    QByteArray handleRepairNexusMod(const QJsonObject& req);
+    QByteArray handleRepairStatus(const QJsonObject& req);
 
     // Shared by set_loot_rule / delete_loot_rule: parse and check the request,
     // then write the edited userlist inside a revertable transaction.

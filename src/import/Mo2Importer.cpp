@@ -304,6 +304,20 @@ static QString assignStagingFolder(ModEntry& e, const QString& stagingRoot,
     return stagingRoot + "/" + e.stagingFolder;
 }
 
+// A staging root is shared by all Solero profiles. Name-based folders imported
+// from a second MO2/Wabbajack instance must not reuse an existing folder: the
+// new list can have different FOMOD selections or versions, and merging its
+// entries into the old folder leaves obsolete files (and symlinks to the old
+// instance) behind. Reserve every existing directory before assigning folders
+// for a new import. Mods shared among profiles in this single import still share
+// one entry/folder through the caller's `taken` set.
+static void reserveExistingStagingFolders(const QString& stagingRoot,
+                                         QSet<QString>& taken) {
+    for (const QString& name :
+         QDir(stagingRoot).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+        taken.insert(name.toLower());
+}
+
 // Stage one MO2 mod into stagingRoot and return a ModEntry for the staged copy.
 // Callers check the source exists first. `taken` carries reserved folder names
 // across the import.
@@ -548,6 +562,7 @@ Mo2ImportResult Mo2Importer::importProfile(const QString& mo2ProfileDir,
     int staged = 0;
     int copyFailures = 0;
     QSet<QString> taken; // assigned name-based staging folders, kept unique
+    reserveExistingStagingFolders(stagingRoot, taken);
     for (ModEntry& e : entries) {
         if (e.type == EntryType::Mod) {
             // Skip MO2's non-content artifact folders (e.g. ModGroups).
@@ -653,6 +668,7 @@ Mo2InstanceImportResult Mo2Importer::importInstance(const QString& mo2InstanceDi
     QHash<QString, ModEntry> sharedMods; // lowercased name -> staged ModEntry
     int copyFailures = 0;
     QSet<QString> taken; // assigned name-based staging folders, kept unique
+    reserveExistingStagingFolders(stagingRoot, taken);
     for (const QString& name : uniqueOrder) {
         ModEntry staged = stageMod(name, modsDir, stagingRoot, symlinkMods, copyFailures, taken);
         sharedMods.insert(name.toLower(), staged);

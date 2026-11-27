@@ -97,6 +97,75 @@ static QByteArray curlPostJson(const QString& url, const QByteArray& body, QStri
     return curlRun(args, err);
 }
 
+NexusApi::CollectionArchive NexusApi::collectionArchive(const QString& slug, int revision,
+                                                        const QString& game) {
+    CollectionArchive result;
+    const QJsonObject request{
+        {"query", "query($slug: String!, $domain: String!, $revision: Int) { "
+                  "collectionRevision(slug: $slug, domainName: $domain, revision: $revision, "
+                  "viewAdultContent: true) { revisionNumber revisionStatus discardedAt "
+                  "collectionSchemaId downloadLink collection { game { domainName } } } }"},
+        {"variables", QJsonObject{{"slug", slug}, {"domain", game},
+                                  {"revision", revision > 0 ? QJsonValue(revision)
+                                                                           : QJsonValue(QJsonValue::Null)}}}
+    };
+    const auto response = QJsonDocument::fromJson(curlPostJson(
+        "https://api.nexusmods.com/v2/graphql", QJsonDocument(request).toJson(QJsonDocument::Compact),
+        &result.error)).object();
+    if (!result.error.isEmpty()) return result;
+    const auto entry = response["data"].toObject()["collectionRevision"].toObject();
+    if (entry.isEmpty()) {
+        const auto errors = response["errors"].toArray();
+        const QString code = errors.isEmpty() ? QString()
+            : errors.first().toObject()["extensions"].toObject()["code"].toString();
+        result.error = code == "NOT_FOUND"
+            ? QStringLiteral("Nexus could not find that published collection revision for %1.").arg(game)
+            : QStringLiteral("Nexus could not resolve the collection revision. Try again or open a local archive.");
+        return result;
+    }
+    const QString domain = entry["collection"].toObject()["game"].toObject()["domainName"].toString();
+    if (domain != game) {
+        result.error = domain.isEmpty() ? "Nexus did not identify the collection's game."
+                                       : "This collection targets " + domain + ".";
+        return result;
+    }
+    if (entry["revisionStatus"].toString() != "published" || !entry["discardedAt"].isNull()) {
+        result.error = "This collection revision is no longer available for installation from Nexus.";
+        return result;
+    }
+    const int schemaId = entry["collectionSchemaId"].toInt();
+    if (schemaId != 1) {
+        result.error = schemaId == 2
+            ? "This collection uses the Wabbajack format. Open it with the Wabbajack installer."
+            : "This collection uses an unsupported archive format.";
+        return result;
+    }
+    const int resolvedRevision = entry["revisionNumber"].toInt();
+    const QString endpoint = entry["downloadLink"].toString();
+    const QUrl link = QUrl("https://api.nexusmods.com").resolved(QUrl(endpoint, QUrl::StrictMode));
+    if (resolvedRevision <= 0 || (revision > 0 && revision != resolvedRevision) ||
+        endpoint.isEmpty() || !link.isValid() || link.scheme() != "https" ||
+        link.host() != "api.nexusmods.com" || link.port(-1) != -1 || !link.userInfo().isEmpty() ||
+        (!link.path().startsWith("/v1/") && !link.path().startsWith("/v2/"))) {
+        result.error = "Nexus did not return a usable archive endpoint for this revision.";
+        return result;
+    }
+    result.revision = resolvedRevision;
+    if (!keyAvailable()) {
+        result.error = "Connect your Nexus account in Settings to download a collection archive, "
+                       "or open an archive you already have.";
+        return result;
+    }
+    const auto mirrors = QJsonDocument::fromJson(
+        curlGet(link.toString(QUrl::FullyEncoded), &result.error));
+    if (!result.error.isEmpty()) return result;
+    const auto links = mirrors.isArray() ? mirrors.array() : mirrors.object()["download_links"].toArray();
+    result.url = pickMirror(links, AppConfig::instance().preferredDownloadServer());
+    if (result.url.isEmpty() && result.error.isEmpty())
+        result.error = "Nexus did not supply an archive link. Download the collection archive in your browser and open it locally.";
+    return result;
+}
+
 QString NexusApi::numericGameId(const QString& game) {
     const QString slug = game.toLower();
     if (slug == "skyrim") return "110";                    // Skyrim LE
@@ -357,10 +426,12 @@ NexusApi::FileList NexusApi::fileList(const QString& modId, const QString& game)
     FileList out;
     if (modId.isEmpty()) return out;
     qCInfo(lcNexus) << "files" << game << "mod" << modId;
-    QByteArray body = curlGet(kBase + game + "/mods/" + modId + "/files.json");
+    QByteArray body = curlGet(kBase + game + "/mods/" + modId + "/files.json", &out.error);
     if (body.isEmpty()) { qCWarning(lcNexus) << "files: empty response for mod" << modId; return out; }
     auto doc = QJsonDocument::fromJson(body);
-    if (!doc.isObject()) return out;
+    if (!doc.isObject() || !doc.object()["files"].isArray()) {
+        out.error = "Nexus returned an unexpected file-list response."; return out;
+    }
     const auto root = doc.object();
     for (const auto& v : root["files"].toArray()) {
         auto o = v.toObject();
@@ -368,6 +439,7 @@ NexusApi::FileList NexusApi::fileList(const QString& modId, const QString& game)
         int id = o["file_id"].toInt();
         f.fileId = id > 0 ? QString::number(id) : QString();
         f.name = o["file_name"].toString();
+        f.displayName = o["name"].toString();
         f.version = o["version"].toString();
         f.category = o["category_name"].toString();
         f.description = o["description"].toString();

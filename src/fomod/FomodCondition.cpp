@@ -37,7 +37,13 @@ FomodCondition FomodCondition::parse(const QDomElement& element) {
 }
 
 bool FomodCondition::evalLeaf(const QHash<QString, QString>& flags,
-                              const FilePresent& filePresent) const {
+                              const FilePresent& filePresent, const FileState& fileState) const {
+    if (fileState && m_leafKind != LeafKind::Flag) {
+        const auto state = fileState(m_key);
+        if (m_leafKind == LeafKind::FileActive) return state == FomodFileState::Active;
+        if (m_leafKind == LeafKind::FileInactive) return state == FomodFileState::Inactive;
+        if (m_leafKind == LeafKind::FileMissing) return state == FomodFileState::Missing;
+    }
     switch (m_leafKind) {
         case LeafKind::Flag:         return flags.value(m_key) == m_value;
         case LeafKind::FileActive:   return filePresent(m_key);
@@ -51,15 +57,15 @@ bool FomodCondition::evalLeaf(const QHash<QString, QString>& flags,
 }
 
 bool FomodCondition::evaluate(const QHash<QString, QString>& flags,
-                              const FilePresent& filePresent) const {
+                              const FilePresent& filePresent, const FileState& fileState) const {
     if (m_alwaysTrue) return true;
-    if (m_isLeaf) return evalLeaf(flags, filePresent);
+    if (m_isLeaf) return evalLeaf(flags, filePresent, fileState);
     if (m_children.isEmpty()) return true;
     if (m_op == Op::And) {
-        for (const auto& ch : m_children) if (!ch.evaluate(flags, filePresent)) return false;
+        for (const auto& ch : m_children) if (!ch.evaluate(flags, filePresent, fileState)) return false;
         return true;
     }
-    for (const auto& ch : m_children) if (ch.evaluate(flags, filePresent)) return true;
+    for (const auto& ch : m_children) if (ch.evaluate(flags, filePresent, fileState)) return true;
     return false;
 }
 

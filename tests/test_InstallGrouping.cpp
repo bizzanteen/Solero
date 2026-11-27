@@ -26,6 +26,48 @@ static ModEntry separator(const QString& id, const QString& name) {
 class TestInstallGrouping : public QObject {
     Q_OBJECT
 private slots:
+    void supplementalFileGetsItsOwnNameUnderMainMod() {
+        ModList list;
+        list.append(mod("main", "More Painful Death Sounds SE", "123"));
+        QCOMPARE(suggestedInstallName(list, "123", "More Painful Death Sounds SE",
+            "More Painful Death Sounds - Update for Plugin", "/tmp/nexus-skyrimspecialedition-123-456.7z", "456"),
+            QString("More Painful Death Sounds - Update for Plugin"));
+        QCOMPARE(suggestedInstallName(list, "123", "More Painful Death Sounds SE",
+            "Update for Plugin", "/tmp/update.zip", "456"),
+            QString("More Painful Death Sounds SE - Update for Plugin"));
+    }
+
+    void usesCleanArchiveNameAndDeduplicatesSiblings() {
+        ModList list;
+        list.append(mod("main", "Cool Armour", "123"));
+        list.append(mod("patch", "Cool Armour - Optional Patch", "123", "main"));
+        QCOMPARE(suggestedInstallName(list, "123", "Cool Armour", {},
+            "/tmp/Cool Armour - Optional Patch-123-1-0-1700000000.7z", "456"),
+            QString("Cool Armour - Optional Patch (2)"));
+        QCOMPARE(suggestedInstallName(list, "123", "Cool Armour", {},
+            "/tmp/nexus-skyrimspecialedition-123-456.7z", "456"),
+            QString("Cool Armour - Additional file 456"));
+        QCOMPARE(suggestedInstallName(list, "999", "Different Mod", "Optional", "/tmp/file.zip"),
+            QString("Different Mod"));
+    }
+
+    void optionalFilesHaveIndependentVersionsButReplacementChainsWin() {
+        auto main = mod("main", "Cool Armour", "123");
+        main.nexusFileId = "100";
+        main.sourceArchive = "Cool Armour-123-1-0-1700000000.zip";
+        NexusApi::NexusFile original;
+        original.fileId = "100"; original.name = main.sourceArchive; original.category = "MAIN";
+        NexusApi::NexusFile patch;
+        patch.fileId = "200"; patch.name = "Optional Patch-123-0-5-1700000001.zip"; patch.category = "OPTIONAL";
+        NexusApi::FileList files; files.files = {original, patch};
+        QVERIFY(isSupplementalInstall(main, "200", patch.name, files));
+        QVERIFY(!isSupplementalInstall(main, "100", original.name, files));
+        files.updates = {{"100", "150"}, {"150", "200"}};
+        QVERIFY(!isSupplementalInstall(main, "200", patch.name, files));
+        QVERIFY(isSupplementalInstall(main, {}, "Update for Plugin-123-0-5-1700000001.zip"));
+        QVERIFY(!isSupplementalInstall(main, {}, "Cool Armour-123-2-0-1700000001.zip"));
+    }
+
     void groupsUnderTheOtherFileOfTheSameMod() {
         ModList l;
         l.append(mod("armour", "Cool Armour", "111"));

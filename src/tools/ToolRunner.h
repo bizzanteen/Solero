@@ -4,6 +4,7 @@
 #include <QString>
 #include <QDateTime>
 #include <QHash>
+#include <QSet>
 namespace solero {
 class ToolRunner {
 public:
@@ -28,7 +29,8 @@ public:
                                const QString& gameDir, const QDateTime& runStart,
                                const DeployRecord& record,
                                const QHash<QString, qint64>& preSnapshot,
-                               QString* warning);
+                               QString* warning,
+                               const QSet<QString>& managedChangedPaths = {});
 private:
     // Shell-style tokenizer that respects single and double quotes.
     static QStringList tokenizeArgs(const QString& s);

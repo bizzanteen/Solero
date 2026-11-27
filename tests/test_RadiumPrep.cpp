@@ -40,6 +40,53 @@ class TestRadiumPrep : public QObject {
     }
 
 private slots:
+    void unstarredOfficialMastersRemainActive() {
+        QTemporaryDir tmp;
+        Profile p("Imported", tmp.path() + "/profiles");
+        p.pluginList() = PluginList::fromPluginsTxt(
+            "*SkyUI.esp\nDragonborn.esm\nUpdate.esm\nSkyrim.esm\nDisabled.esp\nccExample.esl\n");
+        const QString game = tmp.path() + "/game";
+        for (const QString& name : {"Skyrim.esm", "Update.esm", "Dragonborn.esm", "ccExample.esl", "SkyUI.esp"})
+            touch(game + "/Data/" + name);
+        touch(game + "/Data/Dawnguard.esm");
+        touch(game + "/Data/HearthFires.esm");
+        QFile ccc(game + "/Skyrim.ccc");
+        QVERIFY(ccc.open(QIODevice::WriteOnly));
+        ccc.write("ccExample.esl\nccMissing.esl\n");
+        ccc.close();
+        const QString instance = tmp.path() + "/mo2";
+        QString error;
+        QVERIFY2(RadiumPrep::writeFakeMo2(p, game, instance, &error, true), qPrintable(error));
+        const QString expected = "Skyrim.esm\nUpdate.esm\nDawnguard.esm\nHearthFires.esm\nDragonborn.esm\nccExample.esl\nSkyUI.esp\n";
+        const QString profile = instance + "/profiles/solero/";
+        QCOMPARE(readAll(profile + "loadorder.txt"), expected);
+        QString starred;
+        for (const QString& filename : expected.split('\n', Qt::SkipEmptyParts))
+            starred += "*" + filename + "\n";
+        QCOMPARE(readAll(profile + "plugins.txt"), starred);
+        // Exporting does not mutate the imported profile.
+        QVERIFY(!p.pluginList().findByFilename("Update.esm")->enabled);
+    }
+
+    void excludesMissingAndSelfGeneratedPlugins() {
+        QTemporaryDir tmp;
+        Profile p("Runtime", tmp.path() + "/profiles");
+        p.pluginList() = PluginList::fromPluginsTxt(
+            "*Skyrim.esm\n*Missing.esp\n*Occlusion.esp\n*AnvilLOD.esp\n*Valid.esp\n");
+        const QString game = tmp.path() + "/game";
+        for (const QString& name : {"Skyrim.esm", "Occlusion.esp", "AnvilLOD.esp", "Valid.esp"})
+            touch(game + "/Data/" + name);
+        QString error;
+        const QString instance = tmp.path() + "/mo2";
+        QVERIFY2(RadiumPrep::writeFakeMo2(p, game, instance, &error, true, {},
+                    {"occlusion.ESP", "AnvilLOD.esp"}), qPrintable(error));
+        QCOMPARE(readAll(instance + "/profiles/solero/plugins.txt"),
+                 QString("*Skyrim.esm\n*Valid.esp\n"));
+        QCOMPARE(readAll(instance + "/profiles/solero/loadorder.txt"),
+                 QString("Skyrim.esm\nValid.esp\n"));
+        QVERIFY(p.pluginList().findByFilename("Missing.esp")->enabled);
+    }
+
     void writeFakeMo2_writesInstanceFiles() {
         QTemporaryDir tmp;
         const QString root = tmp.path();
@@ -47,6 +94,8 @@ private slots:
         seedPlugins(p);
 
         const QString gameDir = root + "/game";
+        touch(gameDir + "/Data/Skyrim.esm");
+        touch(gameDir + "/Data/SkyUI.esp");
         touch(gameDir + "/Data/ZZZ.bsa");
         touch(gameDir + "/Data/AAA.bsa");
         touch(gameDir + "/Data/textures/note.txt");
@@ -73,6 +122,8 @@ private slots:
         seedPlugins(p);
 
         const QString gameDir = root + "/game";
+        touch(gameDir + "/Data/Skyrim.esm");
+        touch(gameDir + "/Data/SkyUI.esp");
         touch(gameDir + "/Data/ZZZ.bsa");
         touch(gameDir + "/Data/AAA.bsa");
         touch(gameDir + "/Data/textures/note.txt");
@@ -131,6 +182,8 @@ private slots:
         }
 
         const QString gameDir = root + "/game";
+        touch(gameDir + "/Data/Skyrim.esm");
+        touch(gameDir + "/Data/SkyUI.esp");
         QDir().mkpath(gameDir + "/Data");
         const QString installDir = root + "/tools/radium";
         const QString outDataDir = root + "/staging/Radium Output/Data";
@@ -153,6 +206,8 @@ private slots:
         Profile p("ASSOS", root + "/profiles");
         seedPlugins(p);
         const QString gameDir = root + "/game";
+        touch(gameDir + "/Data/Skyrim.esm");
+        touch(gameDir + "/Data/SkyUI.esp");
         QDir().mkpath(gameDir + "/Data");
         const QString installDir = root + "/tools/radium";
         const QString outDataDir = root + "/staging/Radium Output/Data";
@@ -221,6 +276,8 @@ private slots:
         QFile::link(staging + "/has_data/Data", modsDir + "/stale_link");
 
         const QString gameDir = root + "/game";
+        touch(gameDir + "/Data/Skyrim.esm");
+        touch(gameDir + "/Data/SkyUI.esp");
         QDir().mkpath(gameDir + "/Data");
 
         QString err;

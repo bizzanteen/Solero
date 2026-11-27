@@ -342,6 +342,8 @@ bool Profile::saveExecutables() const {
         o["isPrimary"]         = e.isPrimary;
         o["isCapturingOutput"] = e.isCapturingOutput;
         o["outputModId"]       = e.outputModId;
+        if (e.clearsOutputBeforeRun.has_value())
+            o["clearsOutputBeforeRun"] = *e.clearsOutputBeforeRun;
         o["iconPath"]          = e.iconPath;
         QJsonArray acts;
         for (const auto& a : e.extraActions) {
@@ -359,12 +361,24 @@ bool Profile::saveExecutables() const {
 }
 
 bool Profile::loadExecutables() {
+    // A profile can be reloaded in place (for example after reverting an AI
+    // transaction). Replace its tool list rather than appending it again.
+    m_executables.clear();
     QFile f(executablesPath());
     if (!f.open(QIODevice::ReadOnly)) return false;
+    QSet<QString> seenIds;
+    bool repairedExecutables = false;
     for (const auto& v : QJsonDocument::fromJson(f.readAll()).array()) {
         auto o = v.toObject();
         Executable e;
         e.id                = o["id"].toString();
+        // Older reloads may already have persisted duplicate entries. Keep the
+        // first configured tool for each id, preserving distinct custom tools.
+        if (!e.id.isEmpty() && seenIds.contains(e.id)) {
+            repairedExecutables = true;
+            continue;
+        }
+        if (!e.id.isEmpty()) seenIds.insert(e.id);
         e.name              = o["name"].toString();
         e.binaryPath        = o["binaryPath"].toString();
         e.workingDir        = o["workingDir"].toString();
@@ -376,7 +390,13 @@ bool Profile::loadExecutables() {
         e.isPrimary         = o["isPrimary"].toBool(false);
         e.isCapturingOutput = o["isCapturingOutput"].toBool(false);
         e.outputModId       = o["outputModId"].toString();
+        if (o["clearsOutputBeforeRun"].isBool())
+            e.clearsOutputBeforeRun = o["clearsOutputBeforeRun"].toBool();
         e.iconPath          = o["iconPath"].toString();
+        if (e.id == "landscapefixer" && e.iconPath == ":/icons/tools/autoblend.png") {
+            e.iconPath = ":/icons/tools/landscapefixer.ico";
+            repairedExecutables = true;
+        }
         for (const auto& av : o["extraActions"].toArray()) {
             auto ao = av.toObject();
             ToolAction a;
@@ -388,6 +408,9 @@ bool Profile::loadExecutables() {
         }
         m_executables.append(e);
     }
+    f.close();
+    if (repairedExecutables && !saveExecutables())
+        qCWarning(lcProfile) << "Could not save repaired tool list:" << executablesPath();
     return true;
 }
 

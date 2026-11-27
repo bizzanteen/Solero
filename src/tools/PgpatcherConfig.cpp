@@ -24,12 +24,10 @@ QJsonObject buildSettings(const QJsonObject& existing,
     game["type"] = 0; // Skyrim SE
     params["game"] = game;
 
-    // None (0): PGPatcher reads the deployed Data, which Solero already
-    // conflict-resolved, so it's the right final state to patch. MO2 mode would add
-    // per-mod conflict detection, but its "Set Mods" UI renders black under Proton
-    // on RADV. The populate path is kept for if that's ever revisited.
+    // MO2 (2): the generated profile exposes Solero's active mods and priority
+    // order so PGPatcher can resolve conflicts against their winning sources.
     QJsonObject mm = params.value("modmanager").toObject();
-    mm["type"] = 0; // None - read the deployed (already-merged) game Data
+    mm["type"] = 2; // PGPatcher's Mod Organizer 2 mode
     mm["mo2instancedir"] = winePath(fakeMo2Dir);
     mm["mo2useloosefileorder"] = true;
     params["modmanager"] = mm;

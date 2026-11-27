@@ -10,6 +10,8 @@
 #include <QMenu>
 #include <QApplication>
 #include <QPalette>
+#include <QPushButton>
+#include <QHBoxLayout>
 
 namespace solero {
 
@@ -39,13 +41,20 @@ ConflictsTab::ConflictsTab(QWidget* parent) : QWidget(parent) {
         m_filterText = t.trimmed();
         applyFilter();
     });
-    layout->addWidget(m_filter);
+    auto* filterRow = new QHBoxLayout;
+    filterRow->addWidget(m_filter);
+    auto* selectAll = new QPushButton("Select All", this);
+    selectAll->setToolTip("Select all visible conflict files (Ctrl+A)");
+    filterRow->addWidget(selectAll);
+    layout->addLayout(filterRow);
 
     m_tree = new QTreeWidget(this);
     m_tree->setHeaderLabels({"File", "Detail"});
     m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_tree->header()->resizeSection(1, 200);
     m_tree->setRootIsDecorated(true);
+    m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    connect(selectAll, &QPushButton::clicked, m_tree, &QTreeWidget::selectAll);
     // Char-level elision for long file paths / conflict details ("path/to/fi…").
     m_tree->setItemDelegate(new ElideRightDelegate(m_tree));
     m_tree->setTextElideMode(Qt::ElideRight);
@@ -89,6 +98,7 @@ void ConflictsTab::refresh() {
     if (!winning.isEmpty()) {
         auto* winRoot = new QTreeWidgetItem(m_tree, {QString("WINNING (%1 files)").arg(winning.size()), ""});
         QFont f; f.setBold(true); winRoot->setFont(0, f);
+        winRoot->setFlags(winRoot->flags() & ~Qt::ItemIsSelectable);
         winRoot->setForeground(0, QColor("#27ae60"));
         winRoot->setExpanded(true);
         for (const auto& path : winning) {
@@ -109,6 +119,7 @@ void ConflictsTab::refresh() {
     if (!losing.isEmpty()) {
         auto* loseRoot = new QTreeWidgetItem(m_tree, {QString("LOSING (%1 files)").arg(losing.size()), ""});
         QFont f; f.setBold(true); loseRoot->setFont(0, f);
+        loseRoot->setFlags(loseRoot->flags() & ~Qt::ItemIsSelectable);
         loseRoot->setForeground(0, QColor("#c0392b"));
         loseRoot->setExpanded(true);
         for (const auto& path : losing) {
@@ -146,34 +157,51 @@ void ConflictsTab::showContextMenu(const QPoint& pos) {
     if (!m_profile) return;
     QTreeWidgetItem* item = m_tree->itemAt(pos);
     if (!item) return;
-    const QString modId   = item->data(0, kRoleModId).toString();   // == m_currentModId
-    const QString relPath = item->data(0, kRoleRelPath).toString();
-    if (modId.isEmpty() || relPath.isEmpty()) return; // group header / placeholder
+    if (item->data(0, kRoleRelPath).toString().isEmpty()) return;
+    // Keep a multi-selection when right-clicking one of its rows.
+    if (!item->isSelected()) {
+        m_tree->clearSelection();
+        item->setSelected(true);
+    }
+    QStringList paths;
+    bool canSet = false, canClear = false;
+    const QString modId = m_currentModId;
+    for (auto* selected : m_tree->selectedItems()) {
+        const QString path = selected->data(0, kRoleRelPath).toString();
+        if (path.isEmpty() || selected->isHidden()
+            || (selected->parent() && selected->parent()->isHidden())) continue;
+        paths << path;
+        const QString forced = m_profile->winnerOverride(path);
+        canSet |= forced != modId;
+        canClear |= !forced.isEmpty();
+    }
+    if (paths.isEmpty()) return;
 
     QMenu menu(this);
-    const QString forced = m_profile->winnerOverride(relPath);
-    // Force the currently-shown mod to win this path on the next deploy.
-    if (forced != modId) {
-        menu.addAction(QString("Set \"%1\" as winner for this file").arg(modDisplayName(modId)),
-                       this, [this, relPath, modId]{
-            m_profile->setWinnerOverride(relPath, modId);
+    if (canSet) {
+        const QString label = paths.size() == 1
+            ? QString("Set \"%1\" as winner for this file").arg(modDisplayName(modId))
+            : QString("Set \"%1\" as winner for %2 selected files").arg(modDisplayName(modId)).arg(paths.size());
+        menu.addAction(label, this, [this, paths, modId]{
+            for (const QString& path : paths) m_profile->setWinnerOverride(path, modId);
             m_profile->save();
             emit fileRulesChanged();
             refresh();
         });
     }
-    if (!forced.isEmpty()) {
-        if (!menu.isEmpty()) menu.addSeparator(); // separate Set from Clear when both show
-        menu.addAction(QString("Clear winner override (currently: %1)").arg(modDisplayName(forced)),
-                       this, [this, relPath]{
-            m_profile->clearWinnerOverride(relPath);
+    if (canClear) {
+        menu.addAction(paths.size() == 1 ? "Clear winner override"
+                                        : QString("Clear winner overrides for %1 selected files").arg(paths.size()),
+                       this, [this, paths]{
+            for (const QString& path : paths) m_profile->clearWinnerOverride(path);
             m_profile->save();
             emit fileRulesChanged();
             refresh();
         });
     }
-    if (!menu.isEmpty())
-        menu.exec(m_tree->viewport()->mapToGlobal(pos));
+    if (!menu.isEmpty()) menu.addSeparator();
+    menu.addAction("Select All", m_tree, &QTreeWidget::selectAll);
+    menu.exec(m_tree->viewport()->mapToGlobal(pos));
 }
 
 } // namespace solero

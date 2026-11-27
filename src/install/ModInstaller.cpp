@@ -12,6 +12,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <algorithm>
+#include <QSet>
 
 namespace solero {
 
@@ -34,30 +35,18 @@ QString ModInstaller::extractTmpTemplate() {
 
 bool ModInstaller::moveNormalized(const QString& extractDir,
                                   const QString& modDir,
-                                  const InstallLayout& layout) {
+                                  const InstallLayout& layout,
+                                  const QMap<QString, QString>* fileLayout) {
     QDir extract(extractDir);
-    QDirIterator it(extractDir, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    QDirIterator it(extractDir, QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         QString full = it.next();
         QString rel = extract.relativeFilePath(full);
 
-        QString stripped = rel;
-        for (int i = 0; i < layout.stripComponents; ++i) {
-            int slash = stripped.indexOf('/');
-            if (slash < 0) { stripped.clear(); break; }
-            stripped = stripped.mid(slash + 1);
-        }
-        if (stripped.isEmpty()) continue;
-
-        // A top-level "fomod" holds ModuleConfig.xml and installer images, which
-        // would leak into Data on the fallback that stages everything.
-        {
-            const int slash = stripped.indexOf('/');
-            const QString topComp = slash < 0 ? stripped : stripped.left(slash);
-            if (topComp.compare("fomod", Qt::CaseInsensitive) == 0) continue;
-        }
-
-        QString target = layout.wrapInData ? ("Data/" + stripped) : stripped;
+        const QString target = fileLayout ? fileLayout->value(rel)
+                                         : DataDirDetector::destinationFor(rel, layout);
+        if (target.isEmpty()) continue;
+        if (!isSafeRelPath(rel) || !isSafeRelPath(target)) return false;
         QString dst = modDir + "/" + target;
         QDir().mkpath(QFileInfo(dst).path());
         QFile::remove(dst);
@@ -194,7 +183,50 @@ InstallResult ModInstaller::stageSimple(InstallPrep& prep, const QString& stagin
     InstallResult r;
     qCInfo(lcInstall) << "stageSimple start:" << prep.modName << "-> staging" << stagingRoot;
     if (!prep.ok) { r.errorMessage = prep.errorMessage; qCWarning(lcInstall) << "stageSimple: prep not ok -" << prep.errorMessage; return r; }
-    if (prep.layout.isFomod && !prep.fullyExtracted) extractFull(prep, onProgress); // wizard only extracted fomod/; rare parse-fail fallback needs all files
+    if (!prep.fullyExtracted && !extractFull(prep, onProgress)) {
+        r.errorMessage = "Could not finish extracting the archive.";
+        return r;
+    }
+    // Validate the whole plan before a reinstall removes existing staged files.
+    if (prep.fileLayoutReviewed) {
+        QSet<QString> targets;
+        const QString canonicalBase = QFileInfo(prep.extractDir).canonicalFilePath() + "/";
+        if (prep.fileLayout.isEmpty()) { r.errorMessage = "No files selected for installation."; return r; }
+        for (auto it = prep.fileLayout.cbegin(); it != prep.fileLayout.cend(); ++it) {
+            const QFileInfo source(prep.extractDir + "/" + it.key());
+            const QString key = it.value().toLower();
+            if (!isSafeRelPath(it.key()) || !isSafeRelPath(it.value()) || it.value().isEmpty()
+                || !source.isFile() || !source.canonicalFilePath().startsWith(canonicalBase)
+                || targets.contains(key)) {
+                r.errorMessage = "The file layout contains an invalid or duplicate destination.";
+                return r;
+            }
+            targets.insert(key);
+        }
+        for (const QString& target : targets) {
+            QString parent = target;
+            while (parent.contains('/')) {
+                parent = parent.left(parent.lastIndexOf('/'));
+                if (targets.contains(parent)) {
+                    r.errorMessage = "A file and folder have the same destination in the file layout.";
+                    return r;
+                }
+            }
+        }
+    }
+    if (!prep.fileLayoutReviewed && AppConfig::instance().gameType() == AppConfig::skyrimSeGame()) {
+        QStringList targets;
+        QDirIterator files(prep.extractDir, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+        while (files.hasNext()) {
+            const QString source = QDir(prep.extractDir).relativeFilePath(files.next());
+            const QString target = DataDirDetector::destinationFor(source, prep.layout);
+            if (!target.isEmpty()) targets << target;
+        }
+        if (!DataDirDetector::problems(targets).isEmpty()) {
+            r.errorMessage = "This archive needs a file layout review before it can be installed.";
+            return r;
+        }
+    }
     r.modId = existingModId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : existingModId;
     r.modName = prep.modName;
     r.isFomod = prep.layout.isFomod;
@@ -220,7 +252,8 @@ InstallResult ModInstaller::stageSimple(InstallPrep& prep, const QString& stagin
         }
     }
     QDir().mkpath(modDir);
-    if (!moveNormalized(prep.extractDir, modDir, prep.layout)) {
+    if (!moveNormalized(prep.extractDir, modDir, prep.layout,
+                        prep.fileLayoutReviewed ? &prep.fileLayout : nullptr)) {
         r.errorMessage = "The archive extracted but files could not be moved into the staging folder. Check that the staging directory is writable and has enough free space."; qCWarning(lcInstall) << "stageSimple: moveNormalized failed for" << r.modName; QDir(modDir).removeRecursively(); return r;
     }
     r.success = true;
@@ -274,7 +307,7 @@ InstallResult ModInstaller::stageFomod(InstallPrep& prep, const QString& staging
 }
 
 bool ModInstaller::copyFomodFiles(const QString& fomodBase, const QList<FomodFile>& files,
-                                  const QString& modDir) {
+                                  const QString& modDir, bool gameRoot) {
     // FOMOD spec: when two sources write the same destination, the one with the
     // higher priority wins. We copy last-writer-wins, so stable-sort ASCENDING
     // by priority - higher priority is copied last and overwrites lower.
@@ -283,6 +316,7 @@ bool ModInstaller::copyFomodFiles(const QString& fomodBase, const QList<FomodFil
                      [](const FomodFile& a, const FomodFile& b){ return a.priority < b.priority; });
 
     const QString cleanMod = QDir::cleanPath(modDir);
+    const QString targetRoot = gameRoot ? modDir : modDir + "/Data";
     bool allOk = true;
     for (const FomodFile& f : ordered) {
         // reject source paths that escape the FOMOD base (path traversal).
@@ -304,9 +338,9 @@ bool ModInstaller::copyFomodFiles(const QString& fomodBase, const QList<FomodFil
         bool isDir = f.isFolder || QFileInfo(src).isDir();
         if (isDir) {
             // Folder: copy CONTENTS into Data/<destination> (empty destination => Data root).
-            QString dst = modDir + "/Data" + (f.destination.isEmpty() ? QString() : ("/" + f.destination));
+            QString dst = targetRoot + (f.destination.isEmpty() ? QString() : ("/" + f.destination));
             // extra guard: the resolved path must stay under the mod dir.
-            if (!QDir::cleanPath(dst).startsWith(cleanMod + "/")) {
+            if (QDir::cleanPath(dst) != cleanMod && !QDir::cleanPath(dst).startsWith(cleanMod + "/")) {
                 qCWarning(lcInstall) << "copyFomodFiles: destination escapes mod dir, skipping" << dst;
                 allOk = false; continue;
             }
@@ -320,7 +354,7 @@ bool ModInstaller::copyFomodFiles(const QString& fomodBase, const QList<FomodFil
             // folders; falling back to the source buried the plugins a level down.
             QString destRel = f.destination.isEmpty() ? QFileInfo(f.source).fileName()
                                                       : f.destination;
-            QString dst = modDir + "/Data/" + destRel;
+            QString dst = targetRoot + "/" + destRel;
             // extra guard: the resolved path must stay under the mod dir.
             if (!QDir::cleanPath(dst).startsWith(cleanMod + "/")) {
                 qCWarning(lcInstall) << "copyFomodFiles: destination escapes mod dir, skipping" << dst;
@@ -337,6 +371,7 @@ bool ModInstaller::copyFomodFiles(const QString& fomodBase, const QList<FomodFil
 
 bool ModInstaller::isSafeRelPath(const QString& rel) {
     if (rel.isEmpty()) return true;              // empty destination => Data root
+    if (rel.contains('\\') || rel.contains(':')) return false;
     if (rel.startsWith('/')) return false;       // absolute path escapes the base
     const QStringList parts = rel.split('/', Qt::SkipEmptyParts);
     for (const QString& p : parts)
